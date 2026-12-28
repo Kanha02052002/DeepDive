@@ -90,6 +90,7 @@ pub fn describe(items: &[Item], x: f32, y: f32, focus: Option<Key>) -> Vec<Node>
                 ),
                 What::Hit(name) => (name.clone(), Role::Button),
                 What::Tap { name, .. } => (name.to_string(), Role::Button),
+                What::Send(_) => ("Send".into(), Role::Button),
                 What::Words { lines, .. } => (lines.join(" "), Role::Words),
                 What::Chip { name, place, end, on, .. } => {
                     let all = [name.as_str(), place, end].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();

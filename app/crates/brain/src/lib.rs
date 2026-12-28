@@ -9,9 +9,13 @@ mod hub;
 mod know;
 mod log;
 mod memory;
+mod page;
 mod plan;
+mod recipe;
+mod route;
 mod run;
 mod safety;
+mod say;
 mod sense;
 mod steps;
 #[cfg(test)]
@@ -22,6 +26,7 @@ mod web;
 mod words;
 
 pub use log::HistoryRow;
+pub use recipe::{load as load_skills, Recipe};
 
 use deepdive_types::{config, config::Config, Command, Event, From, Model, Screen, ScreenError};
 use hub::{lock, Limits, Request, Shared, Task};
@@ -39,6 +44,8 @@ pub struct Parts {
     pub plan: Option<Arc<dyn Model>>,
     /// Steps in when one of the others fails. On this computer, so that nothing goes anywhere the person did not choose.
     pub fallback: Option<Arc<dyn Model>>,
+    /// Know-how for the planning model, from the skill folders.
+    pub recipes: Vec<Recipe>,
     /// Called from worker threads, one event at a time per job. It should return quickly.
     pub emit: Arc<dyn Fn(Event) + Send + Sync>,
 }

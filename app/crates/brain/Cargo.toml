@@ -8,3 +8,8 @@ license.workspace = true
 deepdive-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+deepdive-models.workspace = true
+# Only for the tests that show themselves in the real bar.
+deepdive-ui.workspace = true

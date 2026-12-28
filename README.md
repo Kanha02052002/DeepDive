@@ -20,12 +20,13 @@ when it is done, an exclamation mark when something went wrong. Brackets or a sc
   **Try the name** shows what was heard each time you say it, and lets what was misheard count as the name too.
 - **Send by itself** (Settings, Voice, off at first) starts as soon as you stop talking. When it is off, words it is not sure of wait in
   the box for you to check. Anything that deletes, sends or pays asks first either way.
-- **While you type**, apps and files that fit appear below. Choose with the arrow keys and Enter, or click. Enter alone does what the
-  first line says.
+- **While you type**, apps and files that fit appear below. Choose with the arrow keys and Enter, or click. Enter alone, or the
+  square with the arrow, does what the first line says. The last answer stays below the box while you type the next request.
 - **Preview** changes nothing, **Guide** points, **Live** really does it. It starts in Preview. The word at the end of the box shows
   which one is on; press it to change it, to work in the background, to undo, or for the settings.
-- Esc twice always stops it. During a live run, so does moving the mouse or pressing a key, unless all that is left is to wait for
-  an app, file or website it has just opened.
+- Esc twice always stops it. During a live run, so does pressing a key, and moving the mouse while it is just doing something. While
+  a page loads or a model thinks, the mouse is yours.
+- Its pointer goes to a control before it uses it, so you see what comes next.
 - After a preview, **Do it** carries out what was just shown, without changing the mode.
 - When nothing on screen fits, it says so and offers to look it up on Google. It asks first, because that sends your words there.
 - When it is not clear what you mean ("open studio" with two such apps), it asks back. Answer with **Speak** or **Type**.
@@ -51,8 +52,10 @@ Things to say or type:
 | `turn it off`, `do that again`, `the other one`, `no, I meant Italic` | goes on from what was just done, for two minutes |
 | `wait, stop`, `don't do that`, `actually click Italic instead` | stops what is running, or does the other thing instead |
 | `save that as morning setup`, later `morning setup` | a routine, stored as readable text |
+| `go to Google and search for the chess club, and open its Instagram page as well` | the planning model works it out step by step: it looks, acts, reads the result and tells you briefly what it found |
+| `what's in the folder Movies`, then `open it` | lists what is in it; a folder you name and want opened opens without a question |
 
-Whole tasks ("book me a flight") and questions about a window need a larger model, chosen under Settings, Models: Ollama,
+Whole tasks like these two and questions about a window need a larger model, chosen under Settings, Models: Ollama,
 OpenRouter, LM Studio, llama.cpp, Hugging Face, anything with OpenAI's API, Anthropic, or OpenJarvis. Nothing read from the screen goes
 to a model on the internet until you switch that on; a plain question goes to the model you chose either way. Keys are kept in
 `%LOCALAPPDATA%\DeepDive\keys.dat`, encrypted by Windows so that only your account on this computer can open it.
@@ -64,12 +67,22 @@ how long the answer took, or the company's own reason why it failed. Every model
 
 Some models, marked "cannot write", only pick from a list. They can choose what to click, but not plan or answer.
 
+**Quick decisions** (Settings, Models) can go to a model of their own, for example one on OpenRouter that only decides and does not write.
+It picks among unclear buttons and fields, and which skill fits a request. Planning stays with the other model.
+
 **When a model fails**, from any company and for any reason (no internet, no credit, a wrong name), DeepDive says why and goes on
 with the model on this computer. That one answers and picks controls, but is too small for whole tasks. Another local model can
 step in instead, under "When one of these fails".
 
 It looks for files by name, not by what is in them, and not on a linked phone or in folders kept only in the cloud. Programs,
 scripts, shortcuts and installers it finds are only shown in their folder, never opened.
+
+### Skills
+
+`skills` holds one folder for each kind of task, with a `SKILL.md` that tells the planning model in plain words how to go about it: finding a
+file or folder, opening someone's page, looking something up on the web, and summing up a folder. The model sees only their names
+and descriptions, and opens the one that fits. A skill gives advice and narrows what may be done; it can never allow more. You can
+add your own folder in the same form. A mistake in one is written to the log, and that skill is left out.
 
 ### Its voice
 
@@ -136,7 +149,7 @@ Memory is the private working set, the number Task Manager shows.
 
 ### Not tested yet
 
-A person's voice (only computer voices so far, so accents are open), a real microphone and speakers; OpenRouter or any other cloud model with a real key, Ollama, LM Studio or OpenJarvis for real (only stand-ins);
+A person's voice (only computer voices so far, so accents are open), a real microphone and speakers; Ollama, LM Studio or OpenJarvis for real (only stand-ins);
 more than one monitor; screen readers. How the KittenTTS voices sound to a person: Windows' speech recogniser understood Grace, Iris and
 Martha word for word, or nearly, and Serena least.
 
@@ -146,7 +159,7 @@ Martha word for word, or nearly, and Serena least.
 cargo build --release -p deepdive --manifest-path app\Cargo.toml
 ```
 
-Then copy `deepdive.exe` and `deepdive-app.exe` from `app\target\release` to `bin`. `cargo test --workspace` in `app` runs the tests.
+Then copy `deepdive.exe` and `deepdive-app.exe` from `app\target\release` to `bin`, and the folder `skills` next to them. `cargo test --workspace` in `app` runs the tests.
 
 ## The Python version
 

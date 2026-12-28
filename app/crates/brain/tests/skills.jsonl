@@ -1,0 +1,53 @@
+{"request": "I can't remember where I saved the tax letter, could you locate the file", "skill": "find-file-or-folder", "aside": false}
+{"request": "where did I put my insurance papers", "skill": "find-file-or-folder", "aside": false}
+{"request": "please look for a file that might be called budjet or budget", "skill": "find-file-or-folder", "aside": false}
+{"request": "can you locate the foldr with my holiday pictures", "skill": "find-file-or-folder", "aside": true}
+{"request": "where is the folder that sounds like klod", "skill": "find-file-or-folder", "aside": true}
+{"request": "search my computer for the thing about the car lease", "skill": "find-file-or-folder", "aside": false}
+{"request": "I need you to find a file, I think it started with inv", "skill": "find-file-or-folder", "aside": false}
+{"request": "look around for a folder called something like deep dive", "skill": "find-file-or-folder", "aside": false}
+{"request": "where did i save that presentation from tuesday", "skill": "find-file-or-folder", "aside": true}
+{"request": "find me the folders that could be about school", "skill": "find-file-or-folder", "aside": true}
+{"request": "give me a summary of the folder with the claude projects", "skill": "summarize-folder", "aside": false}
+{"request": "summarise the folder called invoices for me", "skill": "summarize-folder", "aside": false}
+{"request": "what is inside the folder named recipes", "skill": "summarize-folder", "aside": false}
+{"request": "tell me the contents of the folder deepdive on d", "skill": "summarize-folder", "aside": true}
+{"request": "look inside the folder photos and tell me what it is about", "skill": "summarize-folder", "aside": true}
+{"request": "describe the folder with my old backups", "skill": "summarize-folder", "aside": false}
+{"request": "can you explain what this folder claude is for", "skill": "summarize-folder", "aside": false}
+{"request": "summerize the foldr named work", "skill": "summarize-folder", "aside": false}
+{"request": "find the folder called claude and summarize what is in it", "skill": "summarize-folder", "aside": true}
+{"request": "what is in the folder that sounds like cloud", "skill": "summarize-folder", "aside": true}
+{"request": "find and replace every comma in this text", "skill": "", "aside": false}
+{"request": "find the bold button and press it", "skill": "", "aside": false}
+{"request": "where is the setting for dark mode", "skill": "", "aside": false}
+{"request": "look for cheap flights to rome", "skill": "", "aside": true}
+{"request": "what is the capital of peru", "skill": "", "aside": true}
+{"request": "tell me what is inside a battery", "skill": "", "aside": false}
+{"request": "summarize this page", "skill": "", "aside": false}
+{"request": "summarize my unread mail", "skill": "", "aside": false}
+{"request": "explain what a black hole is", "skill": "", "aside": true}
+{"request": "describe the picture on the screen", "skill": "", "aside": true}
+{"request": "open the file menu", "skill": "", "aside": false}
+{"request": "create a new folder called Tax", "skill": "", "aside": false}
+{"request": "rename this folder to Old", "skill": "", "aside": false}
+{"request": "delete the folder downloads", "skill": "", "aside": true}
+{"request": "save the file and close it", "skill": "", "aside": true}
+{"request": "write a polite note in Name", "skill": "", "aside": false}
+{"request": "fill in the form with my name", "skill": "", "aside": false}
+{"request": "is my disk full", "skill": "", "aside": false}
+{"request": "which windows are open", "skill": "", "aside": true}
+{"request": "where is my order from the shop", "skill": "", "aside": true}
+{"request": "search for the best phones under 20000 and tell me which one to buy", "skill": "research-on-the-web", "aside": false}
+{"request": "google the two trains to Harbor and compare them", "skill": "research-on-the-web", "aside": false}
+{"request": "do some research on electric scooters", "skill": "research-on-the-web", "aside": false}
+{"request": "find out on the internet when the museum opens", "skill": "research-on-the-web", "aside": true}
+{"request": "look up the visa rules for Japan and tell me the main ones", "skill": "research-on-the-web", "aside": true}
+{"request": "can you go to Google and search for Mozilla Firefox Club at NWU well-known, and can you open its Instagram page as well?", "skill": "open-someones-page", "aside": false}
+{"request": "open the github profile of the person who wrote curl", "skill": "open-someones-page", "aside": false}
+{"request": "open the official website of the Blue Door cafe", "skill": "open-someones-page", "aside": true}
+{"request": "find Anna Berg and open her linkedin page", "skill": "open-someones-page", "aside": true}
+{"request": "search google for red shoes", "skill": "", "aside": false}
+{"request": "open youtube and play some jazz", "skill": "", "aside": false}
+{"request": "tell me the time in Tokyo", "skill": "", "aside": true}
+{"request": "open the settings page for bluetooth", "skill": "", "aside": true}

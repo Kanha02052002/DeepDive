@@ -16,6 +16,9 @@ const ARROW: [u16; 11] = [
 const BODY: (f32, f32) = (24.0, 36.0);
 const LABEL_AT: f32 = 30.0;
 const LABEL_MOST: f32 = 220.0;
+/// In this time it has reached a control, in seconds. The program waits as long (`Limits::reach`) before it uses the control.
+#[cfg(test)]
+const REACH: f32 = 0.38;
 /// How long the dots it leaves behind can be seen, in seconds, and how far away.
 const TRAIL: f32 = 0.36;
 const TRAIL_FAR: f32 = 150.0;
@@ -147,8 +150,8 @@ impl Companion {
 
     pub fn tick(&mut self, dt: f32) -> bool {
         // Across is quicker than down, which bends every path.
-        self.x.step(dt, 15.0);
-        self.y.step(dt, 11.2);
+        self.x.step(dt, 20.0);
+        self.y.step(dt, 15.0);
         self.alpha.step(dt, if self.alpha.to == 0.0 { 16.0 } else { 26.0 });
         self.press.step(dt, 16.0);
         let u = self.scale;
@@ -160,7 +163,7 @@ impl Companion {
         }
         let (x, y) = (self.x.at, self.y.at);
         self.trail.retain(|t| t.2 < TRAIL && (t.0 - x).hypot(t.1 - y) < TRAIL_FAR * u);
-        let near = (self.x.at - self.x.to).hypot(self.y.at - self.y.to) < 60.0 * u;
+        let near = (self.x.at - self.x.to).hypot(self.y.at - self.y.to) < 100.0 * u;
         if self.ring.is_some() && near && self.alpha.to > 0.0 {
             self.ring_alpha.to = 1.0;
         }
@@ -370,6 +373,20 @@ mod tests {
         }
         let (_, y, _, _) = perch(screens[0], screens[0], 0.0, 1.0);
         assert!(y > 400.0 && y < 700.0, "a full screen document is pointed at in the middle");
+    }
+
+    #[test]
+    fn it_is_there_before_the_control_is_used() {
+        let s = R::new(0.0, 0.0, 1920.0, 1080.0);
+        for (x, y) in [(20.0, 1000.0), (1800.0, 1000.0), (900.0, 300.0)] {
+            let mut c = Companion::new();
+            c.go(R::new(x, y, 100.0, 30.0), s, (960.0, 20.0));
+            (0..(REACH * 60.0) as i32).for_each(|_| {
+                c.tick(1.0 / 60.0);
+            });
+            let far = (c.x.at - c.x.to).hypot(c.y.at - c.y.to);
+            assert!(far < 30.0 && c.ring_alpha.at > 0.3, "{far} away, ring {}", c.ring_alpha.at);
+        }
     }
 
     #[test]

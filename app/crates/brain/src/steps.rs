@@ -388,6 +388,9 @@ pub fn runs_aside(s: &str) -> bool {
 
 /// "Replace the text in Name with hi".
 fn replacing(s: &str, raw: &str) -> Option<Step> {
+    if let Some((_, rest)) = lead(s, &["clear the text in"]).filter(|(_, r)| !r.is_empty()) {
+        return Some(Step { target: unquote(rest).into(), replace: true, ..Step::new(Kind::Type, raw) });
+    }
     let (_, rest) = lead(s, &["replace", "change"])?;
     let (_, rest) = lead(drop(rest, &["the"]), &["text", "contents", "content"])?;
     let rest = drop(drop(rest, &["in", "of"]), &["the"]);
@@ -418,6 +421,10 @@ pub fn parse(raw: &str) -> Step {
         if let Some(keys) = key_name(rest) {
             return Step::of_keys(raw, tail(rest, &["key"]).map_or(rest, |(r, _)| r), &keys);
         }
+        // "Press f5 to refresh it"
+        if let Some((name, keys)) = rest.split_once(" to ").and_then(|(k, _)| Some((k, key_name(k)?))) {
+            return Step::of_keys(raw, tail(name, &["key"]).map_or(name, |(r, _)| r), &keys);
+        }
     }
     // "Ctrl+S" by itself can only be a shortcut.
     if let Some(keys) = key_name(s).filter(|k| k.contains('+')) {
@@ -427,7 +434,7 @@ pub fn parse(raw: &str) -> Step {
         return step;
     }
     if let Some((_, rest)) = lead(s, &["search"]).filter(|(_, r)| !r.is_empty()) {
-        return Step { target: "search".into(), text: unquote(drop(rest, &["for"])).into(), search: true, ..of(Kind::Type) };
+        return Step { target: "search".into(), text: unquote(drop(drop(rest, &["this page", "this site", "this website", "this shop", "this store", "the page", "the site", "the shop"]), &["for"])).into(), search: true, ..of(Kind::Type) };
     }
     if let Some((verb, rest)) = lead(s, &["type", "write", "enter"]).filter(|(_, r)| !r.is_empty()) {
         // Quoted text settles where the text ends; otherwise use the last "in(to)".

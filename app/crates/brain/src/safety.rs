@@ -23,6 +23,8 @@ pub struct Origin {
     pub exact: bool,
     /// Why a planned step cannot be traced back to what the person said.
     pub derived: Option<String>,
+    /// A planned press that only follows a link of a page that is about what the person asked for (see `route::follows`).
+    pub follows: bool,
 }
 
 const RISKY: &[&str] = &[
@@ -230,7 +232,7 @@ fn control(step: &Step, el: &Element, origin: &Origin) -> Verdict {
         return Ask("the name is not in English, so the risk words were not checked".into());
     }
     // A page can call its buttons anything it likes.
-    if el.web && !(origin.exact && step.click == Click::Left && matches!(el.role, Role::Link | Role::Tab)) {
+    if el.web && !(origin.exact && step.click == Click::Left && matches!(el.role, Role::Link | Role::Tab) || origin.follows && step.click == Click::Left && el.role == Role::Link) {
         return Ask("it is on a web page, which chooses its own names".into());
     }
     Allow
@@ -243,7 +245,7 @@ mod tests {
     use crate::steps::parse;
 
     fn on(raw: &str, e: Option<&Element>, app: &str) -> Verdict {
-        check(&parse(raw), e, app, &Apps::default(), &Origin { exact: true, derived: None })
+        check(&parse(raw), e, app, &Apps::default(), &Origin { exact: true, ..Origin::default() })
     }
     fn kind(v: Verdict) -> &'static str {
         match v {
@@ -300,7 +302,7 @@ mod tests {
     fn web_pages() {
         let on_page = |role, exact, click: &str| {
             let e = Element { web: true, ..el(1, role, "Pricing") };
-            kind(check(&parse(click), Some(&e), "chrome", &Apps::default(), &Origin { exact, derived: None }))
+            kind(check(&parse(click), Some(&e), "chrome", &Apps::default(), &Origin { exact, ..Origin::default() }))
         };
         assert_eq!(on_page(Role::Link, true, "click Pricing"), "allow");
         assert_eq!(on_page(Role::Link, false, "click Pricing"), "ask");
@@ -312,7 +314,7 @@ mod tests {
     fn app_rules() {
         let rules = Apps { block: vec!["Bank.exe".into()], ask: vec!["Mail".into()], only: vec![] };
         let bold = el(1, Role::Button, "Bold");
-        let at = |raw: &str, app: &str, rules: &Apps| kind(check(&parse(raw), Some(&bold), app, rules, &Origin { exact: true, derived: None }));
+        let at = |raw: &str, app: &str, rules: &Apps| kind(check(&parse(raw), Some(&bold), app, rules, &Origin { exact: true, ..Origin::default() }));
         assert_eq!(at("click Bold", "bank", &rules), "deny");
         assert_eq!(at("scroll down", "BANK", &rules), "deny");
         assert_eq!(at("click Bold", "mail", &rules), "ask");
@@ -329,7 +331,7 @@ mod tests {
     #[test]
     fn all_reasons_are_given() {
         let rules = Apps { ask: vec!["mail".into()], ..Apps::default() };
-        let v = check(&parse("click Send"), Some(&el(1, Role::Button, "Send")), "mail", &rules, &Origin { exact: false, derived: Some("planned".into()) });
+        let v = check(&parse("click Send"), Some(&el(1, Role::Button, "Send")), "mail", &rules, &Origin { derived: Some("planned".into()), ..Origin::default() });
         assert_eq!(v, Ask("the control says \"send\"; planned; you asked to be asked in this app".into()));
     }
 }

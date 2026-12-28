@@ -173,12 +173,12 @@ fn eval_life_of_the_server() {
     println!("our own memory, the server not counted: {:.1} MB private working set", crate::tests::memory());
 
     let mut asked = 0;
-    let said = model.chat(&[Message { role: "user".into(), content: "Say hello.".into() }], 40, &mut |p| {
+    let said = model.chat(&[Message { role: "user".into(), content: "Say hello.".into(), ..Message::default() }], 40, &mut |p| {
         asked += !p.is_empty() as u32;
         true
     });
     println!("chat: {said:?} in {asked} pieces");
-    let stopped = model.chat(&[Message { role: "user".into(), content: "Count to one hundred.".into() }], 400, &mut |p| p.is_empty());
+    let stopped = model.chat(&[Message { role: "user".into(), content: "Count to one hundred.".into(), ..Message::default() }], 400, &mut |p| p.is_empty());
     assert_eq!(stopped, Err(ModelError::Stopped));
 
     std::thread::sleep(Duration::from_secs(8));

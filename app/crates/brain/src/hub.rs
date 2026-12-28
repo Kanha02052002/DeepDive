@@ -27,6 +27,8 @@ pub struct Limits {
     pub hung: Duration,
     /// Between the two looks that must agree.
     pub twice: Duration,
+    /// For the pointer on the screen to reach a control before the control is used.
+    pub reach: Duration,
     /// For something to change after an action.
     pub change: Duration,
     pub launch: Duration,
@@ -38,14 +40,16 @@ pub struct Limits {
     pub watch: (Duration, Duration),
     pub until: Duration,
     pub aside: Duration,
+    /// For the few words about the results of a search. Later than that, nobody waits for them.
+    pub brief: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         let ms = Duration::from_millis;
         Self {
-            first: ms(3000), later: ms(10_000), settle: ms(1500), hung: ms(30_000), twice: ms(40), change: ms(1500), launch: ms(10_000), files: (ms(2500), ms(20_000)), ask: ms(600_000),
-            watch: (ms(50), ms(15_000)), until: ms(300_000), aside: ms(4 * 3_600_000),
+            first: ms(3000), later: ms(10_000), settle: ms(1500), hung: ms(30_000), twice: ms(40), reach: ms(380), change: ms(1500), launch: ms(10_000), files: (ms(2500), ms(20_000)), ask: ms(600_000),
+            watch: (ms(50), ms(15_000)), until: ms(300_000), aside: ms(4 * 3_600_000), brief: ms(20_000),
         }
     }
 }
@@ -127,11 +131,23 @@ pub enum Waiting {
     Task(String, String),
 }
 
+/// One request and what came of it, in words.
+#[derive(Clone)]
+pub struct Said {
+    pub at: Instant,
+    pub person: String,
+    pub answer: String,
+    /// The answer tells what was on the screen, so it goes only to a model that may see the screen.
+    pub seen: bool,
+}
+
 /// What was talked about lately. Only in memory, only the person's own requests, and forgotten after a while.
 #[derive(Default)]
 pub struct Talk {
-    pub said: VecDeque<(Instant, String, String)>,
+    pub said: VecDeque<Said>,
     pub found: Vec<FoundFile>,
+    /// When that was.
+    pub looked: Option<Instant>,
     /// The search that gave them, to go on with.
     pub search: Option<(Search, String)>,
     pub waiting: Option<(Instant, Waiting)>,
@@ -414,6 +430,11 @@ impl Shared {
     /// Runs something slow on another thread, so that stopping never has to wait for it. `None` when stopped: whatever it
     /// says later is dropped.
     pub fn aside<T: Send + 'static>(self: &Arc<Self>, job: &Job, work: impl FnOnce() -> T + Send + 'static) -> Option<Result<T, String>> {
+        self.aside_for(job, Duration::from_secs(86_400), work)
+    }
+
+    /// The same, but it may take only this long. `None` also when it is late.
+    pub fn aside_for<T: Send + 'static>(self: &Arc<Self>, job: &Job, most: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<Result<T, String>> {
         let slot = Arc::new(Mutex::new(None));
         let (put, sh) = (slot.clone(), self.clone());
         let started = std::thread::Builder::new().name("deepdive-model".into()).spawn(move || {
@@ -425,7 +446,7 @@ impl Shared {
         if let Err(e) = started {
             return Some(Err(e.to_string()));
         }
-        self.sleep(job, Duration::from_secs(86_400), |_| lock(&slot).is_none());
+        self.sleep(job, most, |_| lock(&slot).is_none());
         if job.stopped() { None } else { lock(&slot).take() }
     }
 }

@@ -1,12 +1,15 @@
 //! The run loop: look, choose, check, ask, act, wait, and look again.
 
 use crate::choose::{self, by_words, candidates, describe, label, options_for_model, shortlist, How, Pick, MIN_CONFIDENCE};
-use crate::hub::{lock, unsure, Job, Last, Rejected, Request, Shared, Task, Waiting, FRONT, MOST_JOBS};
+use crate::hub::{lock, unsure, Job, Last, Rejected, Request, Said, Shared, Task, Waiting, FRONT, MOST_JOBS};
 use crate::know::{self, Ask, With};
 use crate::log::{now_ms, safe_name, HistoryRow, Log};
 use crate::memory::{as_line, order, Learned, Order};
-use crate::plan::{self, Around, Next};
+use crate::page;
+use crate::plan;
+use crate::say;
 use crate::safety::{self, Origin, Verdict, BROWSERS};
+use crate::route;
 use crate::sense;
 use crate::steps::{self, Kind, Step};
 use crate::undo::{as_step, Entry};
@@ -14,10 +17,14 @@ use crate::watch::{self, Cond, Now};
 use crate::web;
 use crate::words::{key, lead, ratio, tame, words};
 use deepdive_types::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Whole tasks: the loop with the planning model.
+#[path = "deep.rs"]
+mod deep;
 
 /// Without a planning model, more words than this are taken for a whole task, not a description of one control.
 const LONG: usize = 12;
@@ -87,6 +94,8 @@ struct Worker {
     /// The latest look at a window.
     seen: Option<Snapshot>,
     typed_in: Option<(WindowId, Place)>,
+    /// When the pointer was last sent to a control.
+    pointed: Option<Instant>,
     scrolled: Option<(Instant, i32)>,
 }
 
@@ -115,6 +124,10 @@ struct Run<'a> {
     number: u32,
     /// Nothing comes after the step that is being done.
     last: bool,
+    /// What comes after the step that is being done.
+    ahead: Option<String>,
+    /// The file found may not be the one that was meant, so the step that would open it is left out.
+    hold: bool,
 }
 
 /// The one thread for foreground work.
@@ -172,9 +185,16 @@ fn finish(sh: &Shared, job: &Job, ok: bool) {
     sh.emit(Event::Finished { job: job.id, ok, can_undo });
 }
 
+/// Whether a window is this app's own. The app's name somewhere in a title is not enough: that may be a page about it.
+pub(crate) fn belongs(w: &Window, app: &str) -> bool {
+    let plain = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let (app, program) = (plain(app), plain(&w.app));
+    !app.is_empty() && (program == app || plain(&w.title) == app || program.len() > 2 && (app.contains(&program) || program.contains(&app)))
+}
+
 impl Worker {
     fn new(sh: Arc<Shared>, screen: Box<dyn Screen>) -> Self {
-        Self { sh, screen, seen: None, typed_in: None, scrolled: None }
+        Self { sh, screen, seen: None, typed_in: None, pointed: None, scrolled: None }
     }
 
     /// A first look while the person is still speaking. Blocked apps are not looked at.
@@ -190,7 +210,7 @@ impl Worker {
     fn start<'a>(&'a mut self, job: &Arc<Job>, mode: Mode, from: deepdive_types::From, said: &str) -> Run<'a> {
         let sh = self.sh.clone();
         Run {
-            w: self, sh, job: job.clone(), mode, from, tag: String::new(), said: said.into(), window: None, back: vec![], gone: false, fell_back: false, acted: false, asked_again: false,
+            w: self, sh, job: job.clone(), mode, from, tag: String::new(), said: said.into(), window: None, back: vec![], gone: false, ahead: None, hold: false, fell_back: false, acted: false, asked_again: false,
             row: HistoryRow::default(), lines: vec![], number: 0, last: true,
         }
     }
@@ -325,7 +345,8 @@ impl Run<'_> {
 
     /// A file picked from the list under the text box: the same as finding it and saying "open 1".
     fn picked(&mut self, path: String, show: bool, text: &str) -> bool {
-        lock(&self.sh.talk).found = vec![FoundFile { path, folder: false, bytes: 0, changed: 0 }];
+        let folder = std::path::Path::new(&path).is_dir();
+        lock(&self.sh.talk).found = vec![FoundFile { path, folder, bytes: 0, changed: 0 }];
         let with = if show { With::Show } else { With::Open };
         self.only(Step { with: Some(with), times: 1, ..Step::new(Kind::File, text) })
     }
@@ -377,9 +398,32 @@ impl Run<'_> {
             Some(Waiting::Control(one, _)) => one.as_str(),
             None => text,
         };
+        // Without a model, half of a sentence with a change of mind in it is not split any further.
+        let clear = answered.is_none() && (self.planner().is_ok() || !sense::unsure(text, &|_| false));
+        if let Some(done) = if clear { self.as_a_whole(text) } else { None } {
+            return done;
+        }
         let follows = if answered.is_none() && !self.known(text) { self.follow_up(text) } else { None };
         if let Some(steps) = follows {
             return if steps.is_empty() { false } else { self.steps(steps) };
+        }
+        let doubt = answered.is_none() && self.person() && !self.known(text) && sense::unsure(text, &|_| false) && !self.shown(text) && {
+            let here = self.here(true);
+            // "Get me Blender, scratch that, Audacity": what is left is plain after all.
+            sense::unsure(text, &|s| say::plain(s, &here).is_some())
+        };
+        if doubt {
+            // Half of such a sentence is the wrong half as often as not.
+            if self.planner().is_ok() {
+                return self.plan(text);
+            }
+            self.problem("You changed your mind in that sentence and I am not sure what is left, so nothing was done. Say only what you want in the end.");
+            return false;
+        }
+        if answered.is_none() && !self.known(text) {
+            if let Some(steps) = self.everyday(text) {
+                return steps.is_empty() || self.steps(steps);
+            }
         }
         if self.person() && ["google it", "search it", "look it up", "search that", "google that", "look that up"].contains(&key(text).as_str()) {
             let last = lock(&self.sh.talk).question.clone();
@@ -400,6 +444,11 @@ impl Run<'_> {
             return match self.answer(text) {
                 Ok(None) => true,
                 Ok(Some(want)) => self.instead(text, want),
+                // A search engine does not see this window.
+                Err(Fault::Fail("no_model", why)) if know::on_screen(text) && self.window.is_some() => {
+                    self.problem(why);
+                    false
+                }
                 Err(Fault::Fail("no_model", why)) => self.look_up(text, &why),
                 Err(f) => self.report(f),
             };
@@ -429,6 +478,41 @@ impl Run<'_> {
         }
     }
 
+    /// The plain steps behind an everyday way of saying something. Looks at the window only when it could matter.
+    fn everyday(&mut self, text: &str) -> Option<Vec<String>> {
+        // What a rule already knows for certain stays as it is.
+        let sure = matches!(steps::parse(text).kind, Kind::System | Kind::Scroll | Kind::Again | Kind::Wait | Kind::Switch | Kind::Undo | Kind::Until | Kind::Check | Kind::Know | Kind::File);
+        if !self.person() || sure && steps::split(text).len() < 2 {
+            return None;
+        }
+        let (first, planned) = (self.here(false), self.planner().is_ok());
+        let of = |h: &say::Here| say::plain(text, h).or_else(|| say::among(text, h));
+        // With a model that understands more than words, nothing is guessed.
+        let said = if of(&first).is_some() { of(&self.here(true)) } else { None };
+        let said = said.or_else(|| if planned || steps::split(text).len() > 1 || matches!(steps::parse(text).kind, Kind::Web | Kind::Find | Kind::Frame | Kind::Type | Kind::Open) && !steps::is_question(text) { None } else { say::guess(text, &first) })?;
+        trace::log("job", format!("{} everyday words, in plain form: {}", self.job.id, said.steps.iter().map(|s| trace::request(s)).collect::<Vec<_>>().join(" | ")));
+        if let Some(n) = said.note {
+            self.note(n);
+        }
+        Some(said.steps)
+    }
+
+    /// What there is to talk about; `look` also reads the names in the window.
+    fn here(&mut self, look: bool) -> say::Here {
+        let rules = self.rules();
+        let windows = self.w.screen.windows().into_iter().filter(|w| safety::blocked(&w.app, &rules).is_none()).map(|w| (w.title, w.app)).collect();
+        let (mut names, mut fields) = (vec![], vec![]);
+        if let Some(snap) = look.then(|| self.snapshot().ok()).flatten() {
+            for e in candidates(&Step::new(Kind::Press, ""), &snap.elements).into_iter().filter(|e| !e.password) {
+                names.push(label(e));
+                if choose::takes_text(e) {
+                    fields.push(label(e));
+                }
+            }
+        }
+        say::Here { apps: self.w.screen.apps(), windows, names, fields, browser: BROWSERS.contains(&self.app().to_lowercase().as_str()), looked: look }
+    }
+
     /// A routine or a phrase the person taught.
     fn known(&self, text: &str) -> bool {
         self.sh.memory.routine(text).ok().flatten().is_some() || self.sh.memory.meaning(text, &self.app()).ok().flatten().is_some()
@@ -454,7 +538,7 @@ impl Run<'_> {
             // Nothing to change, so what is left is the request.
             return changed.filter(|r| steps::starts_step(steps::polite(r))).map(steps::split);
         };
-        let said = key(text);
+        let said = key(say::trimmed(text));
         if ["do that again", "do it again", "again", "repeat that", "repeat it", "one more time", "once more", "same again", "do the same again"].contains(&said.as_str()) {
             let again = lock(&self.sh.last_steps).clone();
             return Some(if last.kind == Kind::Scroll { vec!["again".into()] } else { again }).filter(|a| !a.is_empty());
@@ -465,6 +549,9 @@ impl Run<'_> {
             if let Some(way) = way {
                 return Some(vec![format!("turn {way} {}", quoted(name))]);
             }
+        }
+        if let Some(more) = self.more_of(&last, text) {
+            return Some(vec![more]);
         }
         let rest = changed.unwrap_or(text);
         let other = ["the other one", "other one", "the other"].contains(&key(rest).as_str());
@@ -504,6 +591,63 @@ impl Run<'_> {
         let step = steps::parse(text);
         let there = matches!(last.kind, Kind::Open | Kind::Switch) || last.control.as_ref().is_some_and(|c| matches!(c.0, Role::Field | Role::Document | Role::Dropdown));
         (there && step.kind == Kind::Type && !step.search && sense::points(&step.target) && !step.text.contains('"')).then(|| vec![format!("type \"{}\"", step.text)])
+    }
+
+    /// "A bit less" after the volume was changed, and "same with Italic" after Bold was pressed.
+    fn more_of(&mut self, last: &Last, text: &str) -> Option<String> {
+        let said = words(say::trimmed(text));
+        if last.kind == Kind::System {
+            const SMALL: &[&str] = &["a", "bit", "little", "again", "that", "s", "is", "it", "too", "still", "even", "much", "the", "volume", "make", "turn", "slightly", "way", "now", "one", "time", "no", "some", "just", "be", "should", "tad"];
+            const UP: &[&str] = &["up", "louder", "higher", "quiet", "soft"];
+            const DOWN: &[&str] = &["down", "less", "quieter", "softer", "lower", "loud"];
+            let was = steps::parse(&last.raw).system.first().map(|s| s.0)?;
+            // Windows has no undo for these, but each has an opposite.
+            if said.first().is_some_and(|w| w == "undo") || said.join(" ") == "put it back" || lead(&said.join(" "), &["put the sound back", "bring the sound back"]).is_some() {
+                let back = match was {
+                    System::Mute => "unmute the sound",
+                    System::Unmute => "mute the sound",
+                    System::VolumeUp => "volume down",
+                    System::VolumeDown => "volume up",
+                    _ => return None,
+                };
+                return (said.len() <= 7).then(|| back.into());
+            }
+            if !matches!(was, System::VolumeUp | System::VolumeDown | System::SetVolume) {
+                return None;
+            }
+            let any = |l: &[&str]| said.iter().any(|w| l.contains(&w.as_str()));
+            if said.is_empty() || said.len() > 6 || !said.iter().all(|w| w == "more" || [SMALL, UP, DOWN].iter().any(|l| l.contains(&w.as_str()))) {
+                return None;
+            }
+            return match (any(UP), any(DOWN), any(&["more"])) {
+                (true, false, _) => Some("volume up".into()),
+                (false, true, _) => Some("volume down".into()),
+                (false, false, true) => Some(if was == System::VolumeDown { "volume down" } else { "volume up" }.into()),
+                _ => None,
+            };
+        }
+        // "Open YouTube", then "search for jazz": there, not on Google.
+        if last.kind == Kind::Web {
+            let site = lead(&last.raw, &["open", "go to", "visit"]).map(|(_, r)| r).or_else(|| lead(&last.raw, &["search"]).and_then(|(_, r)| r.split_once(" for ")).map(|p| p.0)).and_then(crate::web::site_name).filter(|s| *s != "Google")?;
+            let (_, query) = lead(say::trimmed(text), &["search for", "search", "look for", "look up", "find", "play"])?;
+            let there = crate::words::tail(query, &["there", "in there", "on there", "on it", "in it", "over there"]).map(|(r, _)| r);
+            let elsewhere = words(query).iter().any(|w| ["on", "in", "google", "file", "folder", "my"].contains(&w.as_str()));
+            let query = there.or((!elsewhere).then_some(query)).filter(|q| !words(q).is_empty())?;
+            return Some(format!("search {site} for {query}"));
+        }
+        if !matches!(last.kind, Kind::Press | Kind::Open) {
+            return None;
+        }
+        let s = text.trim_end_matches(['.', '!', '?', ' ']);
+        let rest = lead(s, &["do the same with", "do the same for", "do the same to", "the same with", "the same for", "same with", "same for", "and also", "and then", "and now", "now also", "and", "now", "also", "then"]).map_or(s, |(_, r)| r);
+        let rest = crate::words::tail(rest, &["as well", "too", "also", "please", "now"]).map_or(rest, |(r, _)| r).trim_end_matches([',', ' ']);
+        if rest.len() == s.len() || words(rest).is_empty() || words(rest).len() > 4 || steps::starts_step(rest) {
+            return None;
+        }
+        if last.kind == Kind::Open {
+            return say::program(rest, &self.w.screen.apps()).map(|a| format!("open {a}"));
+        }
+        self.shown(rest).then(|| format!("click \"{}\"", tame(rest, 60)))
     }
 
     /// Asks which of these controls was meant; the next thing the person says can be the answer.
@@ -564,6 +708,10 @@ impl Run<'_> {
     /// Skydive needs the app to be on screen already; here naming it is enough.
     fn elsewhere(&mut self, raw: &str) -> Option<[String; 2]> {
         let (name, rest) = app_in(raw)?;
+        // "My cousin spends hours on Steam" asks for nothing.
+        if !steps::starts_step(steps::polite(&rest)) && !steps::is_question(&rest) && matches!(steps::parse(&rest).kind, Kind::Press | Kind::Web) && say::plain(&rest, &self.here(true)).is_none() {
+            return None;
+        }
         let short = |s: &str| key(s).replace(' ', "");
         let want = short(name);
         if self.window.as_ref().is_some_and(|w| short(&w.app) == want || short(&w.title).ends_with(&want)) {
@@ -607,10 +755,19 @@ impl Run<'_> {
                 }
                 continue;
             }
+            if let Some(plain) = if taught { None } else { self.everyday(&raw) } {
+                plain.into_iter().rev().for_each(|s| todo.push_front((s, true)));
+                continue;
+            }
+            if say::compose(&raw) && self.person() && self.planner().is_err() {
+                self.problem("Writing something new needs a planning model, and none is set up. To type words exactly as you say them, put them in quotation marks: write \"hello\".");
+                return false;
+            }
             if let Some((one, times)) = sense::repeated(&raw).filter(|_| self.sh.memory.routine(&raw).ok().flatten().is_none()) {
                 (0..times).for_each(|_| todo.push_front((one.into(), taught)));
                 continue;
             }
+            self.ahead = todo.front().map(|t| t.0.clone());
             let mut step = steps::parse(&raw);
             if step.browser && !BROWSERS.contains(&self.app().to_lowercase().as_str()) {
                 step = Step::press(&raw, &raw);
@@ -636,14 +793,33 @@ impl Run<'_> {
                 continue;
             }
             let mut used = None;
+            let found = todo.is_empty() && web::is_search(&step);
             // Words that may be a whole task: planned when possible. Otherwise a short one is tried as one control.
-            let task = !step.plain && if self.planner().is_ok() { step.kind == Kind::Type || self.window.is_none() } else { words(&raw).len() > if self.unseen() { FEW } else { LONG } };
+            // A name of a file is a few words. More than that is a sentence the rules did not understand.
+            let odd = step.find.as_ref().is_some_and(|f| f.words.len() > 4) && !raw.contains('"') && self.person() && self.planner().is_ok();
+            let task = odd || !step.plain && if self.planner().is_ok() { step.kind == Kind::Type || self.window.is_none() } else { words(&raw).len() > if self.unseen() { FEW } else { LONG } };
             let went = if task { Err(Fault::Task) } else { self.step_noting(step.clone(), None, &mut used) };
+            if !taught && self.person() && matches!(went, Err(Fault::Task | Fault::Fail("not_found", _))) && matches!(step.kind, Kind::Press | Kind::Open | Kind::Frame) {
+                let here = self.here(true);
+                if let Some(meant) = say::slip(&raw, &here) {
+                    self.note(format!("I took \"{}\" as: {meant}.", tame(&raw, 60)));
+                    todo.push_front((meant, true));
+                    self.number -= 1;
+                    continue;
+                }
+            }
             match went {
                 Ok(went) => {
                     if self.person() && self.live() && went != Went::Shown {
                         let control = used.map(|(e, _)| (e.role, label(&e), step.on.or(e.on.map(|on| !on))));
                         lock(&self.sh.talk).last = Some(Last { at: Instant::now(), raw: raw.clone(), kind: step.kind, control });
+                    }
+                    // It is not certain which file was meant, so nothing is opened.
+                    if std::mem::take(&mut self.hold) {
+                        return true;
+                    }
+                    if found && went == Went::Done && !self.brief() {
+                        return self.report(Fault::Stopped);
                     }
                     // Asked which app was meant: the next steps are for that one.
                     if went == Went::Shown && self.live() && lock(&self.sh.talk).waiting.is_some() {
@@ -665,6 +841,12 @@ impl Run<'_> {
                     return self.look_up(&raw, &why);
                 }
                 // Words that name no control: say so, and offer the one thing that always applies.
+                // Another name, another disk or a shorter word: a model that can plan tries them.
+                Err(Fault::Fail("not_found", why)) if step.kind == Kind::Find && self.person() && self.planner().is_ok() => {
+                    self.note(why);
+                    let rest: Vec<String> = [raw].into_iter().chain(todo.into_iter().map(|t| t.0)).collect();
+                    return self.plan(&rest.join(", then "));
+                }
                 Err(Fault::Fail("not_found", why)) if step.kind == Kind::Open || step.search || step.kind == Kind::Press && (step.strict || !step.plain || words(&step.target).len() > 3) => {
                     // "Open my resume" is a file, not an app.
                     if step.kind == Kind::Open {
@@ -682,6 +864,11 @@ impl Run<'_> {
                         let rest: Vec<String> = [raw].into_iter().chain(todo.into_iter().map(|t| t.0)).collect();
                         return self.plan(&rest.join(", then "));
                     }
+                    // A menu or a button that is not here is nowhere on the web either.
+                    if step.kind == Kind::Press && words(&step.target).last().is_some_and(|w| ["menu", "button", "tab", "checkbox", "icon", "field"].contains(&w.as_str())) {
+                        self.problem(why);
+                        return false;
+                    }
                     return self.look_up(&raw, &why);
                 }
                 Err(f) => return self.report(f),
@@ -696,6 +883,11 @@ impl Run<'_> {
 
     /// Nothing here does what was asked. Says so, and offers to look it up, because that sends the words to a website.
     fn look_up(&mut self, asked: &str, why: &str) -> bool {
+        // A search engine does not see this page either.
+        if self.window.is_some() && know::on_screen(asked) && lead(steps::polite(asked), &["translate", "read", "summarize", "summarise", "explain", "fill in", "fill out", "reply", "answer"]).is_some() {
+            self.problem(why);
+            return false;
+        }
         let found = web::google(web::gist(asked)).filter(|_| self.person());
         let Some(mut step) = found else {
             self.problem(why);
@@ -866,7 +1058,10 @@ impl Run<'_> {
         }
     }
 
-    fn chat_with(&self, m: &Arc<dyn Model>, messages: Vec<Message>, most: u32, mut piece: impl FnMut(&str) + Send + 'static) -> Result<String, Fault> {
+    fn chat_with(&self, m: &Arc<dyn Model>, mut messages: Vec<Message>, most: u32, mut piece: impl FnMut(&str) + Send + 'static) -> Result<String, Fault> {
+        if !m.skills().sees {
+            messages.iter_mut().for_each(|m| m.picture.clear());
+        }
         self.state(State::Thinking);
         let (m, job) = (m.clone(), self.job.clone());
         let out = self.sh.aside(&self.job, move || {
@@ -898,7 +1093,7 @@ impl Run<'_> {
             self.note(format!("Only a guess from the small model on this computer, which is often wrong. {CHECK} For good answers, add a model in Settings, Models."));
         }
         let mine = self.person();
-        let before: Vec<(String, String)> = if mine { lock(&self.sh.talk).said.iter().filter(|t| t.0.elapsed() < FRESH).map(|t| (t.1.clone(), t.2.clone())).collect() } else { vec![] };
+        let before = if mine { self.said_before(self.allowed(&*m).is_ok()) } else { vec![] };
         let (sh, id) = (self.sh.clone(), self.job.id);
         let acts = mine && m.skills().plans;
         // Nothing is shown until it is clear that this is an answer.
@@ -925,12 +1120,8 @@ impl Run<'_> {
         self.sh.emit(Event::Reply { job: self.job.id, text: String::new(), last: true });
         let text = out?;
         if mine {
-            let mut t = lock(&self.sh.talk);
-            t.question = Some(question.into());
-            t.said.push_back((Instant::now(), question.into(), tame(&text, 1500)));
-            if t.said.len() > 4 {
-                t.said.pop_front();
-            }
+            lock(&self.sh.talk).question = Some(question.into());
+            self.remember(question, &text, false);
         }
         Ok(None)
     }
@@ -945,7 +1136,11 @@ impl Run<'_> {
         self.state(State::Thinking);
         let snap = self.glance()?;
         let (sh, id) = (self.sh.clone(), self.job.id);
-        let out = self.chat(&m, plan::ask_about(question, &snap), 500, false, move |p| {
+        let mut messages = plan::ask_about(question, &snap);
+        if m.skills().sees && self.person() && page::bare(&snap) {
+            messages[1].picture = self.picture(&*m).unwrap_or_default();
+        }
+        let out = self.chat(&m, messages, 500, false, move |p| {
             // Models also call with nothing to say, only so that they can be stopped.
             if !p.is_empty() {
                 sh.emit(Event::Reply { job: id, text: p.into(), last: false });
@@ -953,103 +1148,31 @@ impl Run<'_> {
         });
         // The end is always announced, so nothing keeps waiting for more.
         self.sh.emit(Event::Reply { job: self.job.id, text: String::new(), last: true });
-        out.map(|_| None)
-    }
-
-    fn plan(&mut self, goal: &str) -> bool {
-        match self.plan_steps(goal) {
-            Ok(ok) => ok,
-            Err(f) => self.report(f),
+        let text = out?;
+        if self.person() {
+            self.remember(question, &text, true);
         }
+        Ok(None)
     }
 
-    /// What a plan may use besides the window it is in.
-    fn around(&mut self) -> Around {
-        let rules = self.rules();
-        let mut windows: Vec<String> = self.w.screen.windows().into_iter().filter(|w| safety::blocked(&w.app, &rules).is_none()).map(|w| format!("{} ({})", tame(&w.title, 60), tame(&w.app, 30))).collect();
-        windows.truncate(25);
-        let mut apps: Vec<String> = self.w.screen.apps().into_iter().filter(|a| !safety::risky_name(a)).map(|a| tame(&a, 40)).collect();
-        apps.truncate(160);
-        Around { windows, apps, found: vec![] }
-    }
-
-    fn plan_steps(&mut self, goal: &str) -> Result<bool, Fault> {
-        let m = self.planner().or_else(|why| fail("no_model", why))?;
-        self.note(format!("Planning with {}, one step at a time.", m.label()));
-        let mut so_far: Vec<String> = self.lines.iter().map(|l| format!("{l}: done")).collect();
-        let mut tried: HashSet<(String, u64)> = HashSet::new();
-        let mut unknown: HashSet<String> = HashSet::new();
-        let mut around = self.around();
-        for _ in 0..plan::MOST_STEPS {
-            let snap = if self.window.is_some() { Some(self.glance()?) } else { None };
-            let (els, names) = snap.as_ref().map_or((vec![], vec![]), |s| plan::choices(goal, s));
-            let mut problem: Option<String> = None;
-            let next = loop {
-                let messages = plan::ask_next(goal, snap.as_ref(), &els, &names, &so_far, &around, problem.as_deref());
-                match plan::read(&self.chat(&m, messages, 300, true, |_| {})?, &els, &names) {
-                    Ok(next) => break next,
-                    Err(why) if problem.is_none() => problem = Some(why),
-                    Err(why) => return fail("bad_plan", format!("The planning model's answer could not be used twice in a row ({why}), so I stopped.")),
-                }
-            };
-            let (mut step, control) = match next {
-                Next::Done(say) => {
-                    // Without a step before it, it is an answer: "good morning" needs no more than that.
-                    if so_far.is_empty() && !say.is_empty() {
-                        self.reply(&say);
-                    } else {
-                        self.note(if say.is_empty() { "The model says the task is done.".into() } else { format!("The model says it is done: {say}") });
-                    }
-                    return Ok(true);
-                }
-                Next::Ask(question) => {
-                    if !self.person() {
-                        return fail("unclear", format!("The model needs to know: {question}"));
-                    }
-                    lock(&self.sh.talk).waiting = Some((Instant::now(), Waiting::Task(goal.into(), question.clone())));
-                    self.reply(&question);
-                    return Ok(true);
-                }
-                Next::Cannot(say) => return fail("cannot", format!("The model could not go on: {say}")),
-                Next::Step { step, control } => (step, control.map(|i| els[i].clone())),
-            };
-            // Written out in our own words, never the model's.
-            step.planned = true;
-            step.raw = as_line(&step, control.as_ref()).unwrap_or_else(|| step.name().into());
-            let mark = format!("{} {:?} {:?}", step.raw, control.as_ref().map(|e| (&e.automation_id, e.rect.x, e.rect.y)), step.text);
-            if unknown.contains(&mark) {
-                return fail("loop", format!("The model wanted to repeat a step whose outcome is not known ({}), so I stopped.", step.raw));
-            }
-            if !tried.insert((mark.clone(), snap.as_ref().map_or(0, |s| s.fingerprint))) {
-                return fail("loop", format!("The model repeated the same step on the same screen ({}), so I stopped.", step.raw));
-            }
-            self.number += 1;
-            self.sh.emit(Event::Step { job: self.job.id, number: self.number, of: self.number, text: step.raw.clone() });
-            let line = step.raw.clone();
-            let looks = step.kind == Kind::Find;
-            match self.step(step, control.as_ref().map(|e| (Place::of(e), e.rect, How::Planned))) {
-                Err(Fault::Fail("not_found", why)) if looks => so_far.push(format!("{line}: {why}")),
-                Ok(_) if looks => {
-                    around.found = lock(&self.sh.talk).found.iter().take(8).enumerate().map(|(i, f)| know::line(i + 1, f)).collect();
-                    so_far.push(format!("{line}: done, see the files found"));
-                }
-                Ok(_) if !self.live() => {
-                    self.note("The preview ends here: later steps depend on what this one changes.");
-                    return Ok(true);
-                }
-                Ok(Went::Done | Went::Shown) => so_far.push(format!("{line}: done")),
-                Ok(Went::Unsure) => {
-                    unknown.insert(mark);
-                    so_far.push(format!("{line}: outcome unknown, nothing visible changed, do not repeat it"));
-                }
-                Err(Fault::Stale) => so_far.push(format!("{line}: not done, the screen changed first")),
-                Err(f) => return Err(f),
-            }
-            if self.job.stopped() {
-                return Err(Fault::Stopped);
-            }
+    /// What a folder holds or how the computer is doing, for the model: the line for the person, and what was seen.
+    fn observe(&mut self, step: &Step) -> Result<(String, String), Fault> {
+        if !self.person() {
+            return fail("refused", "Refused: only you can look into folders and at this computer, not another program.");
         }
-        fail("too_long", format!("I stopped after {} planned steps. Say how to go on, or give a smaller task.", plan::MOST_STEPS))
+        self.state(State::Thinking);
+        if let Some(Ask::Fact(f)) = step.ask {
+            let seen = self.w.screen.fact(f).unwrap_or_else(|e| format!("not known: {e}"));
+            return Ok((format!("check {}", step.target), seen));
+        }
+        let file = lock(&self.sh.talk).found.get(step.times as usize - 1).cloned();
+        let Some(f) = file else { return Ok(("look into a folder".into(), "there is no such number among the files found".into())) };
+        let name = tame(f.path.rsplit('\\').next().unwrap_or(""), 80);
+        if !f.folder {
+            return Ok((format!("look into \"{name}\""), "that is a file, and only the names of files are known".into()));
+        }
+        let inside = self.w.screen.inside(&f.path);
+        Ok((format!("look into \"{name}\""), know::contents(&f, &inside).0))
     }
 
     // ---- one step ------------------------------------------------------------------------------------------------
@@ -1145,7 +1268,17 @@ impl Run<'_> {
 
     fn snapshot(&mut self) -> Result<Snapshot, Fault> {
         let id = self.may_read()?;
-        match self.w.screen.snapshot(id) {
+        let end = Instant::now() + self.sh.limits.settle;
+        let mut look = self.w.screen.snapshot(id);
+        // A browser cannot be read for a moment while one page makes room for the next.
+        while matches!(look, Err(ScreenError::Failed(_))) && Instant::now() < end {
+            self.sh.nap(&self.job, self.sh.limits.twice * 3);
+            if self.job.stopped() {
+                return Err(Fault::Stopped);
+            }
+            look = self.w.screen.snapshot(id);
+        }
+        match look {
             Ok(s) => {
                 self.row.look_ms += s.took_ms;
                 trace::log("look", format!("{} controls in {}, {} ms", s.elements.len(), s.window.app, s.took_ms));
@@ -1410,8 +1543,20 @@ impl Run<'_> {
         }
     }
 
-    fn point(&self, e: &Element, what: &str) {
+    fn point(&mut self, e: &Element, what: &str) {
+        self.w.pointed = Some(Instant::now());
         self.sh.emit(Event::Point { job: self.job.id, rect: e.rect, label: tame(what, 60) });
+    }
+
+    /// Lets the pointer arrive first. Otherwise a page has already changed when it gets there, and it points at something else.
+    fn pointer_arrives(&mut self) -> Result<(), Fault> {
+        let Some(sent) = self.w.pointed.take() else { return Ok(()) };
+        let look = lock(&self.sh.config).look.clone();
+        let left = self.sh.limits.reach.saturating_sub(sent.elapsed());
+        if look.companion && look.motion && self.person() && !self.job.background && !left.is_zero() {
+            self.sh.nap(&self.job, left);
+        }
+        if self.job.stopped() { Err(Fault::Stopped) } else { Ok(()) }
     }
 
     // ---- acting --------------------------------------------------------------------------------------------------
@@ -1457,7 +1602,7 @@ impl Run<'_> {
             if step.kind == Kind::Type && el.filled && (step.replace || self.w.typed_in.as_ref() != Some(&place)) {
                 doubts.push(if step.replace { "it already has text, and this replaces it" } else { "it already has text, and this adds to it" }.into());
             }
-            let origin = Origin { exact: how == How::Exact, derived: self.derived(step, Some(&el)) };
+            let origin = Origin { exact: how == How::Exact, derived: self.derived(step, Some(&el)), follows: self.follows(step, Some(&el)) };
             let verdict = safety::check(step, Some(&el), &self.app(), &self.rules(), &origin);
             if self.job.stopped() {
                 return Err(Fault::Stopped);
@@ -1633,6 +1778,9 @@ impl Run<'_> {
         if self.job.stopped() {
             return Err(Fault::Stopped);
         }
+        if el.is_some() {
+            self.pointer_arrives()?;
+        }
         let old: Vec<WindowId> = self.w.screen.windows().iter().map(|w| w.id).collect();
         self.log_begin();
         self.state(State::Acting);
@@ -1753,6 +1901,8 @@ impl Run<'_> {
             let after = match self.snapshot() {
                 Ok(s) => s,
                 Err(Fault::Fail("closed", _)) => continue,
+                // The step was taken; only what came of it cannot be seen.
+                Err(Fault::Fail("screen", _)) => return Ok(Went::Unsure),
                 Err(f) => return Err(f),
             };
             changed |= after.fingerprint != before.fingerprint;
@@ -1781,15 +1931,16 @@ impl Run<'_> {
     fn switch(&mut self, step: &Step) -> Result<Went, Fault> {
         let want = step.target.to_lowercase();
         let windows = self.w.screen.windows();
-        let exact = windows.iter().find(|w| w.title.to_lowercase() == want || w.app.to_lowercase() == want);
-        let Some(to) = exact.or_else(|| windows.iter().find(|w| format!("{} {}", w.title, w.app).to_lowercase().contains(&want))).cloned() else {
+        let exact = windows.iter().find(|w| w.title.to_lowercase() == want || w.app.to_lowercase() == want || step.planned && as_shown(w).to_lowercase() == want);
+        let within = || windows.iter().find(|w| format!("{} {}", w.title, w.app).to_lowercase().contains(&want));
+        let Some(to) = exact.or_else(within).or_else(|| cut_short(&windows, &want)).cloned() else {
             return fail("not_found", format!("No open window matches \"{}\".", tame(&step.target, 80)));
         };
         if let Some(why) = safety::blocked(&to.app, &self.rules()) {
             return fail("refused", format!("Refused: {why}."));
         }
         self.row.app = to.app.clone();
-        let origin = Origin { exact: true, derived: self.derived(step, None) };
+        let origin = Origin { exact: true, derived: self.derived(step, None), ..Origin::default() };
         let what = format!("switch to \"{}\"", tame(&to.title, 80));
         match self.permitted(safety::check(step, None, &to.app, &self.rules(), &origin), &what, vec![])? {
             Allowed::Shown => {
@@ -1816,7 +1967,7 @@ impl Run<'_> {
 
     /// Why a step made by a planning model cannot be traced back to what the person said.
     fn derived(&self, step: &Step, el: Option<&Element>) -> Option<String> {
-        step.planned.then(|| plan::derived(&self.said, step, el)).flatten()
+        step.planned.then(|| plan::derived(&self.said, step, el)).flatten().filter(|_| !self.follows(step, el))
     }
 
     fn open(&mut self, step: &Step) -> Result<Went, Fault> {
@@ -1845,7 +1996,7 @@ impl Run<'_> {
         self.row.app = tame(&app, 60);
         let what = format!("open \"{}\"", tame(&app, 60));
         let doubts = if score >= 1.0 { vec![] } else { vec!["the name is only a near match".into()] };
-        let origin = Origin { exact: true, derived: self.derived(step, None) };
+        let origin = Origin { exact: true, derived: self.derived(step, None), ..Origin::default() };
         match self.permitted(safety::check(&found, None, &app, &self.rules(), &origin), &what, doubts)? {
             Allowed::Shown => return Ok(Went::Shown),
             Allowed::No => return fail("not_approved", "Not done: you did not approve it."),
@@ -1891,6 +2042,17 @@ impl Run<'_> {
                 self.go_to(w);
                 self.passed()
             }
+            // It was running, but its window stayed where it was, or the person has gone on to another one.
+            None if let Some(w) = self.w.screen.windows().into_iter().find(|w| old.contains(&w.id) && belongs(w, &app)) => {
+                if !self.job.background {
+                    if let Err(e) = self.w.screen.act(w.id, &Action::Activate { window: w.id }, Way::Front) {
+                        return fail("failed", format!("{app} was already open, but its window did not come to the front: {e}."));
+                    }
+                }
+                self.note(format!("Now in \"{}\", which was already open.", tame(&w.title, 80)));
+                self.go_to(w);
+                self.passed()
+            }
             None => {
                 self.log_end("unknown", "no_window");
                 fail("no_window", format!("I started {app}, but no window appeared. I will not start it again by myself."))
@@ -1910,7 +2072,7 @@ impl Run<'_> {
         }
         let website = step.text.starts_with("http");
         self.row.app = if website { "browser" } else { "windows" }.into();
-        let origin = Origin { exact: true, derived: self.derived(step, None) };
+        let origin = Origin { exact: true, derived: self.derived(step, None), ..Origin::default() };
         // An address can carry anything to anyone, so another program never opens one unseen.
         let doubts = if website && !self.person() { vec!["another program asks for it, and it can send information to that website".into()] } else { vec![] };
         match self.permitted(safety::check(step, None, "", &self.rules(), &origin), &step.target, doubts)? {
@@ -1987,7 +2149,9 @@ impl Run<'_> {
             }
         }
         self.state(State::Thinking);
-        self.note(format!("Looking for {} on all disks.", tame(&step.target, 80)));
+        let search_all = search.within.is_empty();
+        let place = if search_all { "on all disks".to_string() } else { format!("on {}", search.within.join(" and ")) };
+        self.note(format!("Looking for {} {place}.", tame(&step.target, 80)));
         let (least, most) = self.sh.limits.files;
         let most = if step.times > 1 { most * 15 } else { most };
         let began = Instant::now();
@@ -2018,16 +2182,21 @@ impl Run<'_> {
             close = true;
         }
         know::sort(&mut found, &search);
+        let spelled = |f: &FoundFile| search.words.iter().all(|w| f.path.rsplit('\\').next().unwrap_or("").to_lowercase().contains(w.as_str()));
+        let same = know::sounding(&mut found, &search);
+        close |= !found.iter().any(spelled);
         let best: Vec<&str> = found.iter().take(5).map(|f| f.path.as_str()).collect();
         trace::log("files", format!("looked for {:?}, kinds {:?}, folders only {}, spelled differently too {}: {} found in {} ms{}; best: {}", search.words, search.kinds, search.folders_only, search.near, found.len(), began.elapsed().as_millis(), if whole { "" } else { ", not everywhere" }, best.join(" | ")));
         let more = if whole { "" } else { " I did not look everywhere yet: say \"keep looking\" for the rest." };
         if self.person() {
             let mut t = lock(&self.sh.talk);
+            t.looked = Some(Instant::now());
             t.search = Some((search, step.target.clone()));
             t.found = found.iter().take(FOUND_FRESH).cloned().collect();
         }
         if found.is_empty() {
-            return fail("not_found", format!("I found nothing called {}, and nothing close to it.{more} A part of the name is enough.", tame(&step.target, 80)));
+            let (place, more) = match search_all { true => (String::new(), more), false => (format!(" {place}"), if whole { " Say \"look everywhere\" for the other disks." } else { more }) };
+            return fail("not_found", format!("I found nothing called {}{place}, and nothing close to it.{more} A part of the name is enough.", tame(&step.target, 80)));
         }
         let shown: Vec<String> = found.iter().take(6).enumerate().map(|(i, f)| know::line(i + 1, f)).collect();
         if !self.person() || step.planned {
@@ -2035,24 +2204,58 @@ impl Run<'_> {
             return self.passed();
         }
         self.note(shown.join("\n"));
-        let name = tame(found[0].path.rsplit('\\').next().unwrap_or(""), 80);
-        let but = if close { format!("Nothing is called {}, but this is close. ", tame(&step.target, 80)) } else { String::new() };
-        self.reply(&match found.len() {
-            1 => format!("{but}I found {name}. Say \"open it\" or \"show it in its folder\".{more}"),
-            n => format!("{but}I found {}{n}. The best match is {name}. Say \"open 1\" or \"show 2 in its folder\".{more}", if whole { "" } else { "at least " }),
-        });
+        let but = match same {
+            Some(0) => format!("Nothing is called {}, but this sounds the same. ", tame(&step.target, 80)),
+            _ if close => format!("Nothing is called {}, but this is close. ", tame(&step.target, 80)),
+            _ => String::new(),
+        };
+        // The next step says what is in it, so this one only has to say which it is.
+        if self.ahead.as_deref().is_some_and(know::within) {
+            return self.passed();
+        }
+        if self.ahead.as_deref().is_some_and(know::opens_it) {
+            let wanted = step.find.as_ref().map_or(String::new(), |f| f.words.join(" "));
+            let name = found[0].path.rsplit('\\').next().unwrap_or("").to_lowercase();
+            let exact = name == wanted || name.rsplit_once('.').is_some_and(|(stem, _)| stem == wanted);
+            let fits = step.find.as_ref().map_or(0, |f| found.iter().filter(|x| know::good(x, f)).count());
+            // Asked for a folder, so a file of that name is something else.
+            let kind = found[0].folder || step.find.as_ref().is_none_or(|f| !f.folders_only);
+            if !close && kind && (exact || fits == 1 || found.len() == 1) {
+                return self.passed();
+            }
+            self.hold = true;
+        }
+        let also = same.filter(|n| *n > 0).map_or(String::new(), |n| format!(" {} sounds the same: it is number {}.", tame(found[n].path.rsplit('\\').next().unwrap_or(""), 80), n + 1));
+        let more = &format!("{also}{more}");
+        self.reply(&found_words(&found, &but, whole, more));
         self.passed()
+    }
+
+    /// Says what the last search found, when it was the model that asked for it.
+    fn tell_found(&mut self) {
+        let (found, target) = {
+            let t = lock(&self.sh.talk);
+            (t.found.clone(), t.search.as_ref().map_or(String::new(), |s| s.1.clone()))
+        };
+        let said = if found.is_empty() { format!("I found nothing called {}, and nothing close to it. A part of the name is enough.", tame(&target, 80)) } else { found_words(&found, "", true, "") };
+        self.reply(&said);
     }
 
     /// Opens or shows something found before. What could run something is only ever shown.
     fn found_file(&mut self, step: &Step) -> Result<Went, Fault> {
         if step.with.is_none() {
             // "Keep looking".
-            let Some((search, target)) = lock(&self.sh.talk).search.clone() else { return fail("nothing", "I have not looked for a file yet.") };
+            let Some((mut search, target)) = lock(&self.sh.talk).search.clone() else { return fail("nothing", "I have not looked for a file yet.") };
+            if step.raw.to_lowercase().contains("everywhere") {
+                search.within.clear();
+            }
             return self.find_file(&Step { find: Some(search), target, times: 2, ..Step::new(Kind::Find, &step.raw) });
         }
         if !self.person() {
             return fail("refused", "Refused: only you can open files that were found.");
+        }
+        if step.with == Some(With::Inside) {
+            return self.look_inside(step);
         }
         let file = lock(&self.sh.talk).found.get(step.times as usize - 1).cloned();
         let Some(f) = file else {
@@ -2060,12 +2263,15 @@ impl Run<'_> {
         };
         self.row.app = "windows".into();
         let name = tame(f.path.rsplit('\\').next().unwrap_or(""), 80);
-        let open = step.with == Some(With::Open) && !f.folder && safe_file(&f.path);
+        let open = step.with == Some(With::Open) && if f.folder { safe_folder(&f.path) } else { safe_file(&f.path) };
         let what = if open { format!("open \"{name}\"") } else { format!("show \"{name}\" in its folder") };
         if step.with == Some(With::Open) && !open && !f.folder {
             self.note("This kind of file can run something, so I only show it in its folder.");
         }
-        let origin = Origin { exact: true, derived: self.derived(step, None) };
+        // A folder only shows what is in it. One that the person named and wanted open needs no question.
+        let own = words(&self.said);
+        let wanted = open && f.folder && self.person() && choose::has_all(&own, &words(&name)) && ["open", "show", "go"].iter().any(|w| own.iter().any(|o| o == w));
+        let origin = Origin { exact: true, derived: self.derived(step, None).filter(|_| !wanted), ..Origin::default() };
         match self.permitted(safety::check(step, None, "", &self.rules(), &origin), &what, vec![])? {
             Allowed::Shown => return Ok(Went::Shown),
             Allowed::No => return fail("not_approved", "Not done: you did not approve it."),
@@ -2074,7 +2280,11 @@ impl Run<'_> {
         let old: Vec<WindowId> = self.w.screen.windows().iter().map(|w| w.id).collect();
         self.log_begin();
         self.state(State::Acting);
-        let action = if open { Action::OpenFile { path: f.path } } else { Action::Reveal { path: f.path } };
+        let action = match (open, f.folder) {
+            (true, true) => Action::OpenFolder { path: f.path },
+            (true, false) => Action::OpenFile { path: f.path },
+            _ => Action::Reveal { path: f.path },
+        };
         self.only_waits(step);
         match self.w.screen.act(0, &action, Way::Front) {
             Ok(_) | Err(ScreenError::Unknown(_)) => {}
@@ -2088,6 +2298,50 @@ impl Run<'_> {
             self.go_to(w);
         }
         self.note(format!("Done: {what}."));
+        self.passed()
+    }
+
+    /// Says what is in the folder that was just found. A model gets everything there is to know and writes the answer; without one,
+    /// or when it fails, the plain facts are the answer.
+    fn look_inside(&mut self, step: &Step) -> Result<Went, Fault> {
+        let all = {
+            let t = lock(&self.sh.talk);
+            if t.looked.is_some_and(|at| at.elapsed() < FRESH) { t.found.clone() } else { vec![] }
+        };
+        let Some(f) = all.iter().find(|f| f.folder).or(all.first()).cloned() else {
+            // "What is in it" about something else.
+            return self.answer(&step.raw).map(|_| Went::Done);
+        };
+        self.row.app = "windows".into();
+        let name = tame(f.path.rsplit('\\').next().unwrap_or(""), 80);
+        if !f.folder {
+            self.reply(&format!("{name} is a file. I only read the names of files, not what is in them. Say \"open it\" to see it."));
+            return self.passed();
+        }
+        self.state(State::Thinking);
+        self.note(format!("Reading the names in {}.", tame(&f.path, 160)));
+        let inside = self.w.screen.inside(&f.path);
+        let (facts, plain) = know::contents(&f, &inside);
+        let found: Vec<String> = all.iter().take(8).enumerate().map(|(i, f)| know::line(i + 1, f)).collect();
+        let mut said = false;
+        if let (Ok(m), false) = (self.planner(), inside.is_empty()) {
+            let (sh, id) = (self.sh.clone(), self.job.id);
+            let out = self.chat_with(&m, plan::ask_found(&self.said, &found, &facts), 500, move |p| {
+                if !p.is_empty() {
+                    sh.emit(Event::Reply { job: id, text: p.into(), last: false });
+                }
+            });
+            match out {
+                Err(Fault::Stopped) => return Err(Fault::Stopped),
+                Ok(text) => said = !text.trim().is_empty(),
+                Err(_) => self.note("The model did not answer, so here are the plain facts."),
+            }
+        }
+        if said {
+            self.sh.emit(Event::Reply { job: self.job.id, text: String::new(), last: true });
+        } else {
+            self.reply(&plain);
+        }
         self.passed()
     }
 
@@ -2387,6 +2641,15 @@ enum Allowed {
 }
 
 /// How long to leave a window alone after a look, so that looking stays under a twentieth of one processor.
+/// What was found, and what can be said next. `but` comes first, `more` last.
+fn found_words(found: &[FoundFile], but: &str, whole: bool, more: &str) -> String {
+    let name = tame(found[0].path.rsplit('\\').next().unwrap_or(""), 80);
+    match found.len() {
+        1 => format!("{but}I found {name}. Say \"open it\" or \"show it in its folder\".{more}"),
+        n => format!("{but}I found {}{n}. The best match is {name}. Say \"open 1\" or \"show 2 in its folder\".{more}", if whole { "" } else { "at least " }),
+    }
+}
+
 fn cost(s: &Snapshot) -> Duration {
     Duration::from_millis(u64::from(s.took_ms) * 20).min(Duration::from_secs(5))
 }
@@ -2418,6 +2681,23 @@ fn scene(s: &Snapshot) -> Vec<(Role, String, Option<bool>, bool, bool)> {
     let calm = |t: &str| t.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
     let title = (Role::Other, calm(&s.window.title), None, true, false);
     s.elements.iter().map(|e| (e.role, calm(&label(e)), e.on, e.enabled, e.filled)).chain([title]).collect()
+}
+
+/// A window as a model gets to see it in the list of open windows.
+fn as_shown(w: &Window) -> String {
+    format!("{} ({})", tame(&w.title, 60), tame(&w.app, 30))
+}
+
+/// The only window whose title begins like a name that was cut short: "Mozilla Firefox Club at NWU well-known, and\u{2026} (msedge)".
+fn cut_short<'a>(windows: &'a [Window], want: &str) -> Option<&'a Window> {
+    let (name, app) = match want.strip_suffix(')').and_then(|w| w.rsplit_once(" (")) {
+        Some((n, a)) => (n, Some(a)),
+        None => (want, None),
+    };
+    let start = name.trim_end_matches(['\u{2026}', '.', ' ']);
+    let mut fit = windows.iter().filter(|w| app.is_none_or(|a| w.app.to_lowercase() == a) && tame(&w.title, 400).to_lowercase().starts_with(start));
+    let first = fit.next().filter(|_| start.chars().count() >= 4)?;
+    fit.next().is_none().then_some(first)
 }
 
 // The confidence below which people are asked is part of what this module promises.

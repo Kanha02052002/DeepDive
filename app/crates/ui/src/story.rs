@@ -307,6 +307,15 @@ impl Story {
         }
     }
 
+    /// The last answer, which stays in view under the text box and while listening: the next request is often about it.
+    pub fn kept(&self) -> Option<&Job> {
+        if self.menu || !matches!(self.view(), View::Typing | View::Listening) {
+            return None;
+        }
+        let last = self.jobs.iter().rev().find(|j| !j.behind)?;
+        Some(last).filter(|j| !j.active() && j.problem.is_empty() && !j.reply.is_empty() && self.choices(j.id).is_none())
+    }
+
     /// Only the newest finished job may offer undo, because undo always takes the newest actions first.
     pub fn can_undo(&self, id: JobId) -> u32 {
         let newest = self.jobs.iter().rev().find(|j| !j.active());
@@ -1111,6 +1120,33 @@ mod tests {
             assert!(m.apply(Event::Heard { text: "yes".into(), confidence: 0.9 }, 5000).iter().all(|e| !matches!(e, Effect::Send(Command::Answer { .. }))));
             assert_eq!(m.view(), View::Asking(1));
         }
+    }
+
+    #[test]
+    fn the_last_answer_stays_while_the_next_request_is_typed() {
+        let mut m = m();
+        start(&mut m, 1, false);
+        m.apply(Event::Reply { job: 1, text: "Movies holds 12 films.".into(), last: true }, 0);
+        assert!(m.kept().is_none(), "it is on show by itself");
+        m.apply(Event::Finished { job: 1, ok: true, can_undo: 0 }, 0);
+        assert_eq!(m.view(), View::Reply(1));
+        m.act(Act::Open, 0);
+        assert!(m.view() == View::Typing && m.kept().unwrap().id == 1);
+        m.type_in("open the first");
+        assert_eq!(m.kept().unwrap().reply, "Movies holds 12 films.");
+        m.act(Act::Menu, 0);
+        assert!(m.kept().is_none(), "the menu needs the room");
+        m.act(Act::Close, 0);
+        m.act(Act::Close, 0);
+        assert_eq!(m.view(), View::Reply(1), "Esc only closes the box");
+        m.act(Act::Speak, 0);
+        assert!(m.view() == View::Listening && m.kept().is_some());
+        m.act(Act::Stop(None), 0);
+        m.apply(Event::Heard { text: String::new(), confidence: 0.0 }, 0);
+        assert_eq!(m.view(), View::Reply(1), "listening that was cancelled takes nothing away");
+        m.act(Act::Open, 0);
+        m.act(Act::Run("open the first one".into()), 0);
+        assert!(m.kept().is_none() && m.view() == View::Thinking);
     }
 
     #[test]

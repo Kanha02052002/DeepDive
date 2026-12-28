@@ -186,7 +186,7 @@ impl Model for Jarvis {
 
     /// OpenJarvis on this computer may itself pass things on to a cloud model; that is set up there and not visible here.
     fn skills(&self) -> Skills {
-        Skills { plans: true, local: self.client.as_ref().is_ok_and(Client::local) }
+        Skills { plans: true, local: self.client.as_ref().is_ok_and(Client::local), sees: false }
     }
 
     fn choose(&self, request: &str, window: &str, options: &[String]) -> Result<Choice, ModelError> {
@@ -428,7 +428,7 @@ pub(crate) mod tests {
     }
 
     fn hi() -> Vec<Message> {
-        vec![Message { role: "user".into(), content: "hi".into() }]
+        vec![Message { role: "user".into(), content: "hi".into(), ..Message::default() }]
     }
     fn chat(url: &str) -> (Vec<String>, Result<String, ModelError>) {
         let mut pieces = vec![];

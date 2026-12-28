@@ -14,8 +14,12 @@ use windows::{
 /// More controls than this are not worth offering to a small model, and cost memory.
 const MOST: usize = 400;
 const MOST_TEXT: usize = 150;
+/// A web page is mostly text, and what it says is what people ask about.
+const WEB_TEXT: usize = 300;
 const DEEPEST: u32 = 60;
 const NAME: usize = 160;
+/// A paragraph of a web page.
+const PARAGRAPH: usize = 500;
 
 pub struct Uia {
     pub auto: IUIAutomation,
@@ -202,10 +206,10 @@ impl Uia {
                 let text = e.role == Role::Text;
                 if text {
                     out.loading |= says_loading(&e.name);
-                    out.texts += 1;
                 }
-                let room = if text { out.texts <= MOST_TEXT } else { out.elements.len() - out.texts.min(MOST_TEXT) < MOST };
+                let room = if text { out.texts < if inner.web { WEB_TEXT } else { MOST_TEXT } } else { out.elements.len() - out.texts < MOST };
                 if room {
+                    out.texts += text as usize;
                     e.id = out.elements.len() as u32;
                     out.elements.push(e);
                     if place.keep {
@@ -213,7 +217,7 @@ impl Uia {
                     }
                 }
             }
-            if depth < DEEPEST && out.elements.len() < MOST + MOST_TEXT {
+            if depth < DEEPEST && out.elements.len() < MOST + WEB_TEXT {
                 self.walk(&c, inner, depth + 1, out);
             }
         }
@@ -354,7 +358,7 @@ fn glance(el: &IUIAutomationElement, place: &Place) -> Option<Element> {
         let role = role(el.CachedControlType().ok()?);
         let r = el.CachedBoundingRectangle().unwrap_or_default();
         let rect = Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top };
-        let name = label(&el.CachedName().unwrap_or_default().to_string());
+        let name = named(&el.CachedName().unwrap_or_default().to_string(), role, place);
         if role == Role::Other || (role == Role::Text && name.is_empty()) || (!place.any_size && (rect.w < 2 || rect.h < 2)) {
             return None;
         }
@@ -382,7 +386,7 @@ fn read(el: &IUIAutomationElement, place: &Place) -> Option<Element> {
             scroll: is(UIA_ScrollVerticallyScrollablePropertyId),
         };
         let help = clean(&string(el, UIA_HelpTextPropertyId));
-        let mut name = label(&el.CachedName().unwrap_or_default().to_string());
+        let mut name = named(&el.CachedName().unwrap_or_default().to_string(), role, place);
         if name.is_empty() {
             name = help.clone();
         }
@@ -448,14 +452,23 @@ pub fn name_is_content(el: &IUIAutomationElement, name: &str) -> bool {
 }
 
 fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(NAME));
+    cut(s, NAME)
+}
+
+/// What a control is called. Text on a web page is kept longer, because it is there to be read.
+fn named(raw: &str, role: Role, place: &Place) -> String {
+    if role == Role::Text && place.web { cut(raw, PARAGRAPH) } else { label(raw) }
+}
+
+fn cut(s: &str, most: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(most));
     for w in s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()) {
         if !out.is_empty() {
             out.push(' ');
         }
         out.push_str(w);
-        if out.len() > NAME {
-            return out.chars().take(NAME).collect();
+        if out.len() > most {
+            return out.chars().take(most).collect();
         }
     }
     out

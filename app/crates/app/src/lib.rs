@@ -35,7 +35,7 @@ impl Model for Missing {
         "no model".into()
     }
     fn skills(&self) -> Skills {
-        Skills { plans: false, local: true }
+        Skills { plans: false, local: true, sees: false }
     }
     fn choose(&self, _: &str, _: &str, _: &[String]) -> Result<Choice, ModelError> {
         Err(self.0.clone())
@@ -76,6 +76,8 @@ struct Guard {
     jobs: Vec<JobId>,
     /// Since when the mouse and keyboard count too. A hand leaving the "Go ahead" button is not a takeover.
     since: Option<Instant>,
+    /// Something is being done right now, so the mouse counts as well as the keys.
+    acting: bool,
 }
 const GRACE: Duration = Duration::from_millis(800);
 
@@ -107,10 +109,21 @@ impl Told {
     fn sum_up(self) -> Option<String> {
         match self {
             Told { answered: true, .. } | Told { count: 0, .. } => None,
-            Told { count: 1, last, .. } => Some(last),
+            Told { count: 1, last, .. } => Some(shorter(last)),
             Told { last, .. } if last.starts_with("Would") => Some("That was only a preview. Nothing was changed.".into()),
             _ => Some("All done.".into()),
         }
+    }
+}
+
+/// A person knows what they asked for: a search is told by what is there now, and long words are not read back at all.
+fn shorter(done: String) -> String {
+    let Some(what) = done.strip_prefix("Done: ") else { return done };
+    let sought = what.strip_prefix("search ").and_then(|s| s.split_once(" for ")).map(|(_, words)| words.trim_matches(['.', '"']));
+    match sought {
+        Some(words) if words.split_whitespace().count() <= 6 => format!("Here are the results for {words}."),
+        None if what.split_whitespace().count() <= 14 => done,
+        _ => "Done.".into(),
     }
 }
 
@@ -180,6 +193,7 @@ impl Engine {
             choose: logged(choose.clone()),
             plan: plan.map(logged),
             fallback: fallback.map(logged),
+            recipes: skills(),
             emit: Arc::new(emit),
         });
         *lock(&self.0.choose) = Some(choose);
@@ -407,21 +421,29 @@ impl Engine {
             Event::Finished { job, .. } => {
                 g.jobs.retain(|j| j != job);
                 if g.jobs.is_empty() {
-                    g.since = None;
+                    (g.since, g.acting) = (None, false);
                     let watch = g.watch.take();
                     drop(g);
                     drop(watch); // outside the lock: its thread may be reporting right now
                 }
             }
             // Only a live run gets as far as acting; a preview may be watched with the hand on the mouse.
-            Event::State { state: State::Acting } if g.since.is_none() => {
-                g.since = Some(Instant::now());
+            Event::State { state: State::Acting } if !g.acting => {
+                g.acting = true;
+                g.since.get_or_insert_with(Instant::now);
                 if let Some(w) = &g.watch {
                     w.foreground(true);
                 }
             }
+            // Between two steps the mouse is the person's: a page that loads or a model that thinks takes seconds.
+            Event::State { state: State::Waiting | State::Thinking } if g.acting => {
+                g.acting = false;
+                if let Some(w) = &g.watch {
+                    w.only_keys();
+                }
+            }
             Event::State { state: State::Asking } => {
-                g.since = None;
+                (g.since, g.acting) = (None, false);
                 if let Some(w) = &g.watch {
                     w.foreground(false);
                 }
@@ -440,6 +462,8 @@ impl Engine {
             let g = lock(&self.0.guard);
             match g.since {
                 None => return,
+                // Seen just before the last step ended.
+                Some(_) if t == Takeover::Mouse && !g.acting => return,
                 Some(since) if since.elapsed() < GRACE => {
                     // Each arming reports once, so arm again when the grace is over.
                     let (me, left) = (self.clone(), GRACE.saturating_sub(since.elapsed()));
@@ -449,6 +473,9 @@ impl Engine {
                         let g = lock(&me.0.guard);
                         if let (Some(w), Some(_)) = (&g.watch, g.since) {
                             w.foreground(true);
+                            if !g.acting {
+                                w.only_keys();
+                            }
                         }
                     });
                     return;
@@ -563,10 +590,31 @@ mod tests {
     }
 
     #[test]
+    fn between_two_steps_the_mouse_is_free() {
+        let e = Engine(Arc::new(Inner {
+            config: Mutex::default(), brain: Mutex::default(), choose: Mutex::default(), voice: Mutex::default(), talk: Mutex::default(),
+            guard: Mutex::default(), post: Box::new(|_| {}), bus: Mutex::default(), scout: Mutex::default(), ear: Mutex::default(),
+            told: Mutex::default(), reloading: Mutex::default(),
+        }));
+        let now = |s: State| {
+            e.guard(&Event::State { state: s });
+            let g = lock(&e.0.guard);
+            (g.acting, g.since.is_some())
+        };
+        assert_eq!(now(State::Thinking), (false, false), "nothing has been done yet");
+        assert_eq!(now(State::Acting), (true, true));
+        assert_eq!(now(State::Waiting), (false, true), "keys still count");
+        assert_eq!(now(State::Acting), (true, true));
+        assert_eq!(now(State::Asking), (false, false));
+    }
+
+    #[test]
     fn what_is_said_at_the_end() {
         let told = |last: &str, count, answered| Told { last: last.into(), count, answered }.sum_up();
         assert_eq!(told("Done: open Notepad.", 1, false).unwrap(), "Done: open Notepad.");
         assert_eq!(told("Done: press Save.", 3, false).unwrap(), "All done.");
+        assert_eq!(told("Done: search google for \"red shoes\".", 1, false).unwrap(), "Here are the results for red shoes.");
+        assert_eq!(told("Done: search google for \"the best known student clubs at the university in Laketon\".", 1, false).unwrap(), "Done.");
         assert!(told("Would press Save.", 3, false).unwrap().contains("only a preview"), "a preview never claims to have done anything");
         assert_eq!((told("Done: x.", 1, true), told("", 0, false)), (None, None));
     }
@@ -580,4 +628,14 @@ mod tests {
         a.only = vec!["notepad".into(), "Word".into()];
         assert!(blocked(&a, "notepad") && blocked(&a, "calc") && !blocked(&a, "word"));
     }
+}
+
+/// The skill folders that come with DeepDive: beside the program or above it, never in the root of a drive.
+fn skills() -> Vec<brain::Recipe> {
+    let Some(folder) = std::env::current_exe().ok().and_then(|e| e.ancestors().skip(1).take(5).filter(|d| d.parent().is_some()).map(|d| d.join("skills")).find(|d| d.is_dir())) else { return vec![] };
+    let (good, bad) = brain::load_skills(&folder);
+    for (name, why) in bad {
+        deepdive_types::trace::log("skills", format!("{name} is not used: {why}"));
+    }
+    good
 }

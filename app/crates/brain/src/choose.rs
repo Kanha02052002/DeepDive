@@ -263,7 +263,13 @@ pub fn shares(request: &str, e: &Element) -> bool {
 
 /// A different name for each control, safe to put in quotation marks.
 pub fn option_names(options: &[&Element]) -> Vec<String> {
-    let plain: Vec<String> = options.iter().map(|o| Some(tame(&label(o), 60)).filter(|n| !n.is_empty()).unwrap_or_else(|| role_name(o.role).into())).collect();
+    names_up_to(options, 60)
+}
+
+/// The same with names of up to `most` letters.
+pub fn names_up_to(options: &[&Element], most: usize) -> Vec<String> {
+    let full = |o: &Element| if o.name.trim().is_empty() || most <= 60 { label(o) } else { o.name.clone() };
+    let plain: Vec<String> = options.iter().map(|o| Some(tame(&full(o), most)).filter(|n| !n.is_empty()).unwrap_or_else(|| role_name(o.role).into())).collect();
     let mut out: Vec<String> = Vec::with_capacity(plain.len());
     for (n, o) in plain.iter().zip(options) {
         let twice = plain.iter().filter(|p| *p == n).count() > 1 || n.eq_ignore_ascii_case(NONE);

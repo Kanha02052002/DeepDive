@@ -61,7 +61,8 @@ pub fn event(e: &Event) {
         Event::Ask { job, ask, question, reason } => log("job", format!("{job} question {ask}: {} Why: {}", request(question), request(reason))),
         Event::Reply { job, text, .. } if !text.trim().is_empty() => log("answer", format!("{job} {}", request(text))),
         Event::Finished { job, ok, can_undo } => log("job", format!("{job} {}, {can_undo} can be undone", if *ok { "is done" } else { "did not work" })),
-        Event::Reply { .. } | Event::Ahead { .. } | Event::Point { .. } | Event::Loudness { .. } | Event::Hearing { .. } | Event::NameHeard { .. } => {}
+        Event::Point { job, rect: r, .. } => log("job", format!("{job} points at {}, {}, {} wide and {} high", r.x, r.y, r.w, r.h)),
+        Event::Reply { .. } | Event::Ahead { .. } | Event::Loudness { .. } | Event::Hearing { .. } | Event::NameHeard { .. } => {}
     }
 }
 
@@ -83,6 +84,15 @@ impl Model for Logged {
             Err(e) => format!("failed: {e}"),
         };
         log("model", format!("{}: which of {} controls is \"{}\"? {said}. {} ms", self.label(), options.len(), request(words), began.elapsed().as_millis()));
+        out
+    }
+    fn weigh(&self, question: &str, about: &str, options: &[String]) -> Result<Choice, ModelError> {
+        let began = Instant::now();
+        let out = self.0.weigh(question, about, options);
+        if let Ok(c) = &out {
+            let said = c.index.and_then(|i| options.get(i)).map_or("none of them", |s| s.split(':').next().unwrap_or(s));
+            log("model", format!("{}: {question} \"{}\": {said} (sure {:.2}). {} ms", self.label(), request(about), c.confidence, began.elapsed().as_millis()));
+        }
         out
     }
     fn chat(&self, messages: &[Message], most: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
@@ -112,7 +122,7 @@ mod tests {
             "Test".into()
         }
         fn skills(&self) -> Skills {
-            Skills { plans: true, local: true }
+            Skills { plans: true, local: true, sees: false }
         }
         fn choose(&self, _: &str, _: &str, _: &[String]) -> Result<Choice, ModelError> {
             Ok(Choice { index: Some(1), confidence: 0.9, measured: true })
@@ -136,7 +146,7 @@ mod tests {
         event(&Event::Loudness { level: 0.5 });
         let m = Logged(Arc::new(Says(r#"{"do":"type","text":"hunter2"}"#)));
         assert_eq!(m.choose("bold", "Private title", &["a".into(), "button \"Bold\"".into()]).unwrap().index, Some(1));
-        m.chat(&[Message { role: "user".into(), content: "Private screen".into() }], 10, &mut |_| true).unwrap();
+        m.chat(&[Message { role: "user".into(), content: "Private screen".into(), ..Message::default() }], 10, &mut |_| true).unwrap();
         event(&Event::Finished { job: 7, ok: true, can_undo: 1 });
         deepdive_types::trace::start(false, 14);
         let files: Vec<_> = std::fs::read_dir(home.join("logs")).unwrap().flatten().map(|f| f.path()).collect();

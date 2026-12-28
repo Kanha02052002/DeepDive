@@ -19,6 +19,7 @@ __pycache__/
 *.jsonl
 !/app/crates/models/src/eval.jsonl
 !/app/crates/brain/tests/cases.jsonl
+!/app/crates/brain/tests/skills.jsonl
 !/app/crates/voice/tests/said.jsonl
 
 .claude/

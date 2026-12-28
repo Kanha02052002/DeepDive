@@ -41,7 +41,7 @@ fn fits(name: &str, folder: bool, s: &Search) -> bool {
     }
     let name = name.to_lowercase();
     let ending = |k: &String| name.len() > k.len() && name.ends_with(k.as_str()) && name.as_bytes()[name.len() - k.len() - 1] == b'.';
-    (s.kinds.is_empty() || s.kinds.iter().any(ending)) && s.words.iter().all(|w| if s.near { deepdive_types::near(w, &name).is_some() } else { name.contains(w.as_str()) })
+    (s.kinds.is_empty() || s.kinds.iter().any(ending)) && s.takes(&name)
 }
 
 /// Reads one folder. Returns the folders in it.
@@ -88,7 +88,8 @@ fn places() -> Vec<Vec<String>> {
 
 /// True when every place was looked at.
 pub fn find(s: &Search, limit: Duration, stopped: &(dyn Fn() -> bool + Sync), found: &mut dyn FnMut(FoundFile)) -> bool {
-    find_in(places(), s, limit, stopped, found)
+    let places = if s.within.is_empty() { places() } else { vec![s.within.iter().filter(|d| drives().contains(d)).cloned().collect()] };
+    find_in(places, s, limit, stopped, found)
 }
 
 fn find_in(places: Vec<Vec<String>>, s: &Search, limit: Duration, stopped: &(dyn Fn() -> bool + Sync), found: &mut dyn FnMut(FoundFile)) -> bool {
@@ -172,6 +173,15 @@ fn find_in(places: Vec<Vec<String>>, s: &Search, limit: Duration, stopped: &(dyn
     true
 }
 
+/// What is directly in a folder: folders first, then files, each by name.
+pub fn inside(folder: &str) -> Vec<FoundFile> {
+    let mut out = vec![];
+    read(folder, &Search::default(), &mut |f| out.push(f));
+    out.retain(|f| !["desktop.ini", "thumbs.db"].iter().any(|n| f.path.to_lowercase().ends_with(&format!("\\{n}"))));
+    out.sort_by_cached_key(|f| (!f.folder, f.path.to_lowercase()));
+    out
+}
+
 /// It is still there, and still a file.
 pub fn there(path: &str) -> Result<(), ScreenError> {
     let a = unsafe { GetFileAttributesW(PCWSTR(HSTRING::from(path).as_ptr())) };
@@ -186,7 +196,7 @@ mod tests {
     use super::*;
 
     fn s(words: &[&str], kinds: &[&str]) -> Search {
-        Search { words: words.iter().map(|w| w.to_string()).collect(), kinds: kinds.iter().map(|w| w.to_string()).collect(), folders_only: false, most: 50, near: false }
+        Search { words: words.iter().map(|w| w.to_string()).collect(), kinds: kinds.iter().map(|w| w.to_string()).collect(), folders_only: false, most: 50, ..Default::default() }
     }
 
     #[test]
@@ -198,6 +208,11 @@ mod tests {
         assert!(fits("College photos", true, &s(&["photos", "college"], &[])));
         assert!(!fits("Cyberpunk 2077", true, &s(&["cypberpunk"], &[])));
         assert!(fits("Cyberpunk 2077", true, &Search { near: true, ..s(&["cypberpunk"], &[]) }));
+        // One word to the ear, and one word too many.
+        let heard = Search { alike: true, ..s(&["cloud"], &[]) };
+        assert!(fits("Claude", true, &heard) && fits("cloud notes.txt", false, &heard) && !fits("Claude", true, &s(&["cloud"], &[])));
+        assert!(!fits("Claude notes", true, &heard) && !fits("Clyde", true, &heard) && !fits("cold", true, &heard));
+        assert!(fits("Claude", true, &Search { near: true, ..s(&["claude", "things"], &[]) }) && !fits("Claude", true, &Search { near: true, ..s(&["claude", "is", "a", "person"], &[]) }));
         assert!(!fits("wwe", false, &Search { folders_only: true, ..s(&["wwe"], &[]) }));
     }
 
@@ -221,6 +236,9 @@ mod tests {
         let names: Vec<_> = out.iter().map(|f| f.path.clone()).collect();
         assert_eq!(names, [at("home/Documents/deep/er/zeb.txt"), at("home/AppData/x/zeb.txt"), at("disk/a/Zeb two.txt")]);
         assert!(all && out.iter().all(|f| f.bytes == 5 && !f.folder && f.changed > 1_700_000_000));
+        let there: Vec<_> = inside(&at("home")).into_iter().map(|f| (f.path, f.folder)).collect();
+        assert_eq!(there, [(at("home/AppData"), true), (at("home/Documents"), true), (at("home/node_modules"), true)]);
+        assert_eq!(inside(&at("nowhere")), []);
         assert_eq!(run(1, false).0.len(), 1);
         assert!(!run(50, true).1);
         std::fs::remove_dir_all(&top).unwrap();

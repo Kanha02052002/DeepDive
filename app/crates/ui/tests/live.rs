@@ -440,6 +440,26 @@ fn person() {
     until("the keyboard is given back after Esc", || front() == own);
     println!("a tap opens the box, the keyboard goes back");
 
+    // The send button sends like Enter, and has nothing to do while the box is empty.
+    let held = Chord::hold(own);
+    wait(60);
+    drop(held);
+    until("a tap opens the box for the button", || class(front()) == "DeepDiveBox");
+    let host = front();
+    wait(150);
+    let send = eyes.one(island, "Send");
+    assert!(!unsafe { send.CurrentIsEnabled() }.unwrap().as_bool(), "there is nothing to send yet");
+    write(host, "open the garden plan");
+    until("the button can be pressed", || unsafe { eyes.one(island, "Send").CurrentIsEnabled() }.unwrap().as_bool());
+    eyes.press(island, "Send");
+    let s = said.next("the request from the button");
+    assert!(s.starts_with("Run { request: \"open the garden plan\", mode: Preview") && s.contains("from: Person"), "{s}");
+    tell("start 1");
+    tell("done 1");
+    eyes.press(island, "Close");
+    until("the keyboard is given back after the button", || front() == own);
+    println!("the send button sends");
+
     // What is typed brings up files, which the arrow keys choose from.
     let held = Chord::hold(own);
     wait(60);
@@ -502,7 +522,9 @@ fn person() {
     // A key: typed, handed over, and nowhere afterwards.
     eyes.press(set, "Add a model");
     eyes.press(set, "OpenAI or similar");
-    let field = eyes.all(set).into_iter().find(|e| e.0 == "Key" && e.1 == UIA_EditControlTypeId.0).expect("the key field has a name").2;
+    let edit = |name: &str| eyes.all(set).into_iter().find(|e| e.0 == name && e.1 == UIA_EditControlTypeId.0).map(|e| e.2);
+    until("the fields are there, with their names", || edit("Key").is_some() && edit("Model").is_some());
+    let field = edit("Key").unwrap();
     unsafe {
         assert!(field.CurrentIsPassword().unwrap().as_bool());
         field.SetFocus().unwrap();
@@ -515,7 +537,7 @@ fn person() {
     assert!(!load().contains("openai"), "nothing may be saved before it was tested");
     // A name longer than its box makes the box taller, while it is being typed, so that all of it can be read.
     const LONG: &str = "nvidia/nemotron-3.5-super-vl-120b-instruct-and-then-some-more-so-that-it-cannot-fit-in-one-line-of-the-box:free";
-    let model = || eyes.all(set).into_iter().find(|e| e.0 == "Model" && e.1 == UIA_EditControlTypeId.0).expect("the model field has a name").2;
+    let model = || edit("Model").expect("the model field has a name");
     let tall = || unsafe { model().CurrentBoundingRectangle() }.map(|r| r.bottom - r.top).unwrap();
     let one = tall();
     unsafe { model().SetFocus().unwrap() };

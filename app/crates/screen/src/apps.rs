@@ -1,6 +1,6 @@
 //! The apps in the Start menu, and starting them.
 
-use deepdive_types::{safe_address, safe_file, ScreenError, Way};
+use deepdive_types::{safe_address, safe_file, safe_folder, ScreenError, Way};
 use std::{sync::mpsc, time::Duration};
 use windows::{
     core::{w, HSTRING, PCWSTR},
@@ -109,6 +109,19 @@ pub fn open_file(path: &str, way: Way) -> Result<(), ScreenError> {
     execute(path.to_string(), way, "the file").map(drop)
 }
 
+/// Opens a folder itself, so that what is in it is on the screen. Checked here as well, whatever the caller did.
+pub fn open_folder(path: &str, way: Way) -> Result<(), ScreenError> {
+    if !safe_folder(path) {
+        return Err(ScreenError::Refused("that is not an ordinary folder".into()));
+    }
+    crate::files::there(path)?;
+    if !std::path::Path::new(path).is_dir() {
+        return Err(ScreenError::Refused("that is a file and not a folder".into()));
+    }
+    // With the stroke at the end it can only mean the folder, never a program beside it that has the same name.
+    execute(format!("{}\\", path.trim_end_matches('\\')), way, "the folder").map(drop)
+}
+
 /// Shows a file or folder, selected, in File Explorer.
 pub fn reveal(path: &str) -> Result<(), ScreenError> {
     crate::files::there(path)?;
@@ -179,6 +192,42 @@ mod tests {
         assert!(find(&all, "pa").is_err());
         assert!(find(&all, "").is_err());
         assert!(find(&all, "C:\\Windows\\regedit.exe").is_err());
+    }
+
+    /// Everything that is refused, so nothing opens.
+    #[test]
+    fn only_a_folder_opens_as_one() {
+        let refused = |p: &str| matches!(open_folder(p, Way::Front), Err(ScreenError::Refused(_)));
+        let me = std::env::current_exe().unwrap();
+        assert!(refused(me.to_str().unwrap()), "a program is not a folder");
+        for p in ["C:", "Movies", "\\\\server\\share", "shell:Downloads", "C:\\x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "C:\\a /e", "C:\\a\" b", "https://x.example"] {
+            assert!(refused(p), "{p}");
+        }
+        assert!(open_folder("C:\\there is no such folder here", Way::Front).is_err());
+    }
+
+    /// Opens one window of File Explorer on a folder of its own and closes that one again.
+    #[test]
+    #[ignore]
+    fn a_folder_opens_on_what_is_in_it() {
+        use windows::Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE}};
+        let name = format!("deepdive folder test {}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        let find = || ["", " - File Explorer"].iter().find_map(|end| unsafe { FindWindowW(w!("CabinetWClass"), &HSTRING::from(format!("{name}{end}"))) }.ok().filter(|h| !h.is_invalid()));
+        open_folder(dir.to_str().unwrap(), Way::Background).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let mut window = find();
+        while window.is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            window = find();
+        }
+        if let Some(h) = window {
+            let _ = unsafe { PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(window.is_some(), "the title of the window is the folder itself, not the one it is in");
     }
 
     /// Uses the real speakers' setting, so it is run by hand. It puts everything back.

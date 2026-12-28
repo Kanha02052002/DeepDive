@@ -251,6 +251,10 @@ impl View {
     fn one(&self) -> Option<&Provider> {
         self.draft.as_ref().or_else(|| self.config.models.providers.get(self.editing.as_ref()?))
     }
+
+    fn only_decides(&self) -> bool {
+        self.one().is_some_and(|q| decides(&self.offers, q))
+    }
 }
 
 /// The voices to choose from: name in the settings, mood, and whose voice it is.
@@ -885,7 +889,7 @@ fn models_page(v: &View, p: &mut Pen) {
     type Make = fn(String) -> Set;
     let jobs: [(&'static str, &str, &str, &String, bool, Make); 3] = [
         ("plan", "Planning and answering", "Longer tasks and questions. Needs a larger model that writes", &c.plan, true, Set::Plan),
-        ("choose", "Finding buttons and fields", "Runs at every step, so small and quick is best", &c.choose, false, Set::Choose),
+        ("choose", "Quick decisions", "Which button, which field, which skill. Small and quick is best, and models that only decide are made for it", &c.choose, false, Set::Choose),
         ("spare", "When one of them fails", "No internet, no credit, a wrong name: DeepDive says why and goes on with this one", &c.fallback, true, Set::Fallback),
     ];
     for (n, (key, name, help, now, off, make)) in jobs.into_iter().enumerate() {
@@ -1019,7 +1023,7 @@ fn model_page(v: &View, name: &str, p: &mut Pen) {
     };
     if let Trial::Done(t) = &v.test {
         p.row("Planning and answering", &line(&t.writes), End::Nothing);
-        p.row("Finding buttons and fields", &line(&t.picks), End::Nothing);
+        p.row("Quick decisions", &line(&t.picks), End::Nothing);
     }
     let failed = matches!(&v.test, Trial::Done(t) if t.writes.is_err() || t.picks.is_err());
     let running = v.test == Trial::Running;
@@ -1048,6 +1052,11 @@ fn model_page(v: &View, name: &str, p: &mut Pen) {
     p.end();
 }
 
+/// Is this a model that decides between options and cannot write?
+fn decides(offers: &Option<Result<Vec<Offer>, String>>, q: &Provider) -> bool {
+    matches!(offers, Some(Ok(all)) if all.iter().any(|o| o.id == q.model && !o.writes))
+}
+
 fn offers(v: &View, q: &Provider, p: &mut Pen) {
     match &v.offers {
         None => p.note("Looking for its models", Role::Soft),
@@ -1057,14 +1066,15 @@ fn offers(v: &View, q: &Provider, p: &mut Pen) {
             let typed = v.typed.trim();
             if let Some(o) = all.iter().find(|o| o.id == typed) {
                 if !o.writes {
-                    p.note("This one picks from a list but cannot write, so it cannot plan or answer", Role::AccentText);
+                    p.note("A decision model: it takes the quick decisions and leaves planning and answering to the other one", Role::AccentText);
                 }
                 return;
             }
             let (fit, n) = fitting(all, typed);
             for (i, o) in fit.iter().enumerate() {
                 let remark = match (o.writes, o.free && away(q).is_some()) {
-                    (false, _) => "cannot write",
+                    (false, true) => "only decides, free",
+                    (false, _) => "only decides",
                     (_, true) => "free",
                     _ => "",
                 };
@@ -1084,7 +1094,7 @@ fn offers(v: &View, q: &Provider, p: &mut Pen) {
 /// fields otherwise do themselves.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, text: &Text, scale: f32, hints: bool, logo: &Logo, knobs: &[(Key, Spring)]) {
-    let extra = |i: &Item| Extra { mark: None, said: (0.0, 0.0), scale, lit: knobs.iter().find(|k| k.0 == i.key).map_or_else(|| lit(&i.what), |k| k.1.at) };
+    let extra = |i: &Item| Extra::still(i, &touch, scale, knobs.iter().find(|k| k.0 == i.key).map_or_else(|| lit(&i.what), |k| k.1.at));
     let oy = c.oy;
     c.oy = oy - scroll;
     for item in &l.items[l.fixed..] {
@@ -1094,9 +1104,9 @@ pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, 
         match &item.what {
             What::Field { font, boxed, .. } if !hints => {
                 let empty = Item { what: What::Field { hint: String::new(), font: *font, boxed: *boxed }, ..item.clone() };
-                draw_item(c, &empty, item.at, 1.0, touch, theme, text, &extra(item));
+                draw_item(c, &empty, item.at, 1.0, theme, text, &extra(item));
             }
-            _ => draw_item(c, item, item.at, 1.0, touch, theme, text, &extra(item)),
+            _ => draw_item(c, item, item.at, 1.0, theme, text, &extra(item)),
         }
     }
     c.oy = oy;
@@ -1104,7 +1114,7 @@ pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, 
         c.round(R::new(0.0, 0.0, 1e5, l.top), 0.0, back(theme), 1.0);
     }
     for item in &l.items[..l.fixed] {
-        draw_item(c, item, item.at, 1.0, touch, theme, text, &extra(item));
+        draw_item(c, item, item.at, 1.0, theme, text, &extra(item));
     }
     if let Some(at) = l.logo {
         let up = if l.fixed > 0 { 0.0 } else { scroll };
@@ -1163,7 +1173,40 @@ pub struct Settings {
     over_logo: bool,
     icons: [HICON; 2],
     strip: Option<(HDC, HBITMAP, HGDIOBJ, *mut u8, i32)>,
+    motion: bool,
+    /// What the window looked like before the latest change, and how far the new look has taken its place. Whatever changes,
+    /// a page, a list or what lies under the pointer, blends over this way.
+    old: Option<Old>,
+    blend: Spring,
+    /// Where scrolling is on its way to.
+    rolls: Option<Spring>,
 }
+
+/// A picture of the whole window. It is only kept while something changes.
+struct Old {
+    dc: HDC,
+    bitmap: HBITMAP,
+    before: HGDIOBJ,
+    bits: *mut u8,
+    size: (i32, i32),
+    /// Nothing has been drawn since it was taken.
+    new: bool,
+}
+
+impl Drop for Old {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.before);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+const BLEND: f32 = 21.0;
+/// From here on the last of a change can hardly be seen, so that real fields may take their place.
+const NEARLY: f32 = 0.96;
+const ROLL: f32 = 24.0;
 
 const STRIP: i32 = 96;
 /// The timer that ends the trying of a name when no word comes from the voice.
@@ -1254,7 +1297,7 @@ impl Settings {
             recording: false, taken: a.story.shortcut_taken, status: String::new(), problem: false, kitten: (a.services.has_kitten)(()), can_wake: a.services.can_wake, languages: (a.services.languages)(()), open: "", lines: Vec::new(),
         };
         let laid = Laid { items: Vec::new(), fields: Vec::new(), height: 0.0, fixed: 0, top: 0.0, logo: None };
-        let mut s = Self { hwnd, view, laid, scroll: 0.0, fields: Vec::new(), touch: Touch::default(), scale: k, closed: false, down: None, down_at: (0.0, 0.0), knobs: Vec::new(), turn: 0, trial: 0, logo: Logo::still(), ticked: None, over_logo: false, icons: Default::default(), strip: None };
+        let mut s = Self { hwnd, view, laid, scroll: 0.0, fields: Vec::new(), touch: Touch::default(), scale: k, closed: false, down: None, down_at: (0.0, 0.0), knobs: Vec::new(), turn: 0, trial: 0, logo: Logo::still(), ticked: None, over_logo: false, icons: Default::default(), strip: None, motion: false, old: None, blend: Spring::new(1.0), rolls: None };
         s.title(&a.prefs.theme);
         s.icons = [16.0, 32.0].map(|n| {
             let n = (n * k).round() as i32;
@@ -1301,12 +1344,79 @@ impl Settings {
         unsafe { SetTimer(self.hwnd, 1, 15, None) };
     }
 
-    /// Moves the logo on and has only that corner drawn again.
-    fn tick(&mut self) {
+    /// Something moves, so it wants to be asked with every frame.
+    pub fn busy(&self) -> bool {
+        self.ticked.is_some()
+    }
+
+    /// Keeps what is on show, to blend from there to what comes.
+    fn soften(&mut self) {
+        let size = (self.size().0 as i32, self.size().1 as i32);
+        if !self.motion || self.rolls.is_some() || size.0 < 1 || size.1 < 1 || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.old = None;
+            return;
+        }
+        if self.old.as_ref().is_some_and(|o| o.new && o.size == size) {
+            return;
+        }
+        unsafe {
+            let from = GetDC(self.hwnd);
+            if self.old.as_ref().is_none_or(|o| o.size != size) {
+                self.old = None;
+                let dc = CreateCompatibleDC(from);
+                if let Some((b, bits)) = bitmap(dc, size.0, size.1) {
+                    self.old = Some(Old { dc, bitmap: b, before: SelectObject(dc, b), bits, size, new: true });
+                } else {
+                    let _ = DeleteDC(dc);
+                }
+            }
+            if let Some(o) = &mut self.old {
+                o.new = BitBlt(o.dc, 0, 0, size.0, size.1, from, 0, 0, SRCCOPY).is_ok();
+            }
+            ReleaseDC(self.hwnd, from);
+        }
+        if self.old.as_ref().is_some_and(|o| !o.new) {
+            self.old = None;
+        }
+        if self.old.is_some() {
+            self.blend.jump(0.0);
+            self.blend.to = 1.0;
+            if self.ticked.is_none() {
+                self.play();
+            }
+        }
+    }
+
+    /// Moves on whatever moves, and has only that drawn again.
+    pub fn tick(&mut self, a: &App) {
         let Some(was) = self.ticked else { return };
         let now = Instant::now();
-        let dt = (now - was).as_secs_f32().min(0.05);
+        let dt = (now - was).as_secs_f32().min(0.034);
         self.logo.tick(dt);
+        if let Some(mut to) = self.rolls {
+            to.step(dt, ROLL);
+            to.to = to.to.min(self.most());
+            self.rolls = (!to.still()).then_some(to);
+            if to.at.round() != self.scroll {
+                self.scroll = to.at.round();
+                self.place(a);
+            }
+            self.invalidate();
+            if self.rolls.is_none() {
+                self.tell();
+            }
+        }
+        if self.old.is_some() {
+            let was = self.blend.at;
+            self.blend.step(dt, BLEND);
+            if self.blend.still() {
+                self.old = None;
+            }
+            if self.old.is_none() || (was < NEARLY && self.blend.at >= NEARLY) {
+                self.place(a);
+            }
+            self.invalidate();
+        }
         for (key, k) in self.knobs.iter_mut().filter(|k| !k.1.still()) {
             k.step(dt, SWITCH);
             if let Some(n) = self.laid.items.iter().position(|i| i.key == *key) {
@@ -1318,7 +1428,7 @@ impl Settings {
                 }
             }
         }
-        self.ticked = (self.logo.moving() || self.knobs.iter().any(|k| !k.1.still())).then_some(now);
+        self.ticked = (self.logo.moving() || self.old.is_some() || self.rolls.is_some() || self.knobs.iter().any(|k| !k.1.still())).then_some(now);
         unsafe {
             if self.ticked.is_none() {
                 let _ = KillTimer(self.hwnd, 1);
@@ -1396,17 +1506,21 @@ impl Settings {
         let what = called(&q).to_string();
         // Someone who adds a model that writes wants it used: it takes over from the small one that comes with DeepDive.
         let small = a.config.models.providers.get(&a.config.models.plan).is_none_or(|q| q.kind == Kind::Bundled);
+        // One that only decides is good for just one of the jobs, so it gets that one.
+        let decides = t.is_some_and(|t| t.picks.is_ok()) && decides(&self.view.offers, &q);
         let takes = small && t.is_some_and(|t| t.writes.is_ok());
         let r = a.change(|c| {
             c.models.providers.insert(name.clone(), q);
             if takes {
                 c.models.plan = name;
+            } else if decides {
+                c.models.choose = name;
             }
         });
         (self.view.adding, self.scroll) = (false, 0.0);
         self.fresh_fields();
         let how = if t.is_some() { "works and is added" } else { "is added" };
-        self.result(a, r, &format!("{what} {how}. {}", if takes { "It now plans and answers" } else { "Choose below what it is used for" }));
+        self.result(a, r, &format!("{what} {how}. {}", if takes { "It now plans and answers" } else if decides { "It now takes the quick decisions" } else { "Choose below what it is used for" }));
     }
 
     /// Leaves the page of a model. A key saved for one that was never added goes with it.
@@ -1448,7 +1562,7 @@ impl Settings {
                 News::Found(f) => self.view.found = Some(f),
                 News::Offers(turn, o) if turn == self.turn => self.view.offers = Some(o),
                 News::Tested(turn, t) if turn == self.trial => {
-                    if self.view.draft.is_some() && t.writes.is_ok() && t.picks.is_ok() {
+                    if self.view.draft.is_some() && t.picks.is_ok() && (t.writes.is_ok() || self.view.only_decides()) {
                         self.add_draft(a, Some(&t));
                     } else {
                         self.view.test = Trial::Done(t);
@@ -1474,6 +1588,8 @@ impl Settings {
 
     /// Works out the page again and puts the text fields where they belong.
     fn again(&mut self, a: &mut App) {
+        self.motion = a.config.look.motion && a.prefs.motion;
+        self.soften();
         self.laid = layout(&self.view, self.size(), self.scale, a.prefs.zoom, &a.text);
         self.scroll = self.scroll.clamp(0.0, self.most());
         let same = self.fields.len() == self.laid.fields.len() && self.fields.iter().zip(&self.laid.fields).all(|(x, y)| x.0 == y.0);
@@ -1484,6 +1600,9 @@ impl Settings {
                 let Some(What::Field { hint, .. }) = what else { continue };
                 if let Ok(h) = edit::make(self.hwnd, hint, slot_name(slot), if slot == Slot::Key { edit::Kind::Secret } else { edit::Kind::Whole }) {
                     edit::set(h, &self.stored(slot));
+                    unsafe {
+                        let _ = ShowWindow(h, SW_HIDE); // `place` shows it
+                    }
                     self.fields.push((slot, h));
                 }
             }
@@ -1529,22 +1648,65 @@ impl Settings {
         Font { px: (14.0 * self.scale * a.prefs.zoom).round() as i32, ..Default::default() }
     }
 
+    /// While the page blends in, it shows the words of a new field itself. The real field cannot blend, so it comes at the end.
+    fn painted(&self, slot: Slot, h: HWND) -> bool {
+        // What is typed as a key is only ever drawn by the field, as dots.
+        self.old.is_some() && self.blend.at < NEARLY && !unsafe { IsWindowVisible(h) }.as_bool() && unsafe { GetFocus() } != h && (slot != Slot::Key || edit::text(h).is_empty())
+    }
+
+    /// The field at this place, when it is only painted so far.
+    fn early(&self, x: f32, y: f32) -> Option<HWND> {
+        let at = |r: &R| x >= r.x && x < r.right() && y >= self.laid.top && (r.y..r.bottom()).contains(&(y + self.scroll));
+        self.fields.iter().zip(&self.laid.fields).find(|(f, (_, r))| at(r) && self.painted(f.0, f.1)).map(|(f, _)| f.1)
+    }
+
+    /// Writes the words of the fields that are not on show yet.
+    fn write_fields(&self, c: &mut Canvas, a: &App) {
+        let (f, pad) = (self.font(a), (FIELD_PAD * self.scale).round());
+        let line = a.text.line(f);
+        for ((slot, h), (_, r)) in self.fields.iter().zip(&self.laid.fields).filter(|(f, _)| self.painted(f.0, f.1)) {
+            let rows = ((r.h - 8.0 * self.scale) / line).floor().max(1.0);
+            let y = r.y - self.scroll + ((r.h - rows * line) / 2.0).round();
+            if y < self.laid.top {
+                continue;
+            }
+            let words = edit::broken(*h);
+            let hint = self.laid.items.iter().find(|i| i.key == ("field", *slot as u32)).and_then(|i| if let What::Field { hint, .. } = &i.what { Some(hint.clone()) } else { None });
+            // A field writes its hint one point further in.
+            let hinted = words.iter().all(|w| w.is_empty()) as u8 as f32;
+            let (words, role) = if words.iter().all(|w| w.is_empty()) { (vec![hint.unwrap_or_default()], Role::Soft) } else { (words, Role::Text) };
+            for (n, words) in words.iter().take(rows as usize).enumerate() {
+                let y = y + n as f32 * line;
+                c.text(&a.text.mask(words, f), r.x + pad + hinted, y, a.prefs.theme.get(role), 1.0, Some(R::new(r.x + pad, y, r.w - 2.0 * pad, line)));
+            }
+        }
+    }
+
     fn place(&self, a: &App) {
         let line = a.text.line(self.font(a));
-        for ((_, h), (_, r)) in self.fields.iter().zip(&self.laid.fields) {
+        for ((slot, h), (_, r)) in self.fields.iter().zip(&self.laid.fields) {
             let pad = (FIELD_PAD * self.scale).round();
 
             let tall = ((r.h - 8.0 * self.scale) / line).floor().max(1.0) * line;
             let y = r.y - self.scroll + ((r.h - tall) / 2.0).round();
             // Under the fixed part at the top of a narrow window it is not shown at all.
-            let show = if y >= self.laid.top { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            let show = if y >= self.laid.top && !self.painted(*slot, *h) { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
             unsafe {
+                let hidden = !IsWindowVisible(*h).as_bool();
                 let _ = SetWindowPos(*h, None, (r.x + pad) as i32, y as i32, (r.w - 2.0 * pad) as i32, tall as i32, SWP_NOZORDER | SWP_NOACTIVATE | show);
+                if hidden && show == SWP_SHOWWINDOW {
+                    let _ = UpdateWindow(*h); // else it would stand there without its words for a moment
+                }
             }
         }
     }
 
-    fn redraw(&self) {
+    fn redraw(&mut self) {
+        self.soften();
+        self.invalidate();
+    }
+
+    fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
         }
@@ -1748,22 +1910,24 @@ impl Settings {
         self.touch.focus = target.is_none().then_some(to);
         if let Some(r) = self.laid.items[self.laid.fixed..].iter().find(|i| i.key == to).map(|i| i.at) {
             let (h, room) = (self.size().1, 24.0 * self.scale);
-            if r.bottom() - self.scroll > h - room {
-                self.scroll = r.bottom() - h + room;
-            } else if r.y - self.scroll < self.laid.top + room {
-                self.scroll = r.y - self.laid.top - room;
+            let from = self.rolls.map_or(self.scroll, |s| s.to);
+            if r.bottom() - from > h - room {
+                self.roll(r.bottom() - h + room - from, a);
+            } else if r.y - from < self.laid.top + room {
+                self.roll(r.y - self.laid.top - room - from, a);
             }
-            self.scroll = self.scroll.clamp(0.0, self.most()).round();
         }
         self.place(a);
         unsafe {
             let _ = SetFocus(target.unwrap_or(self.hwnd));
         }
+        self.place(a);
         self.tell();
         self.redraw();
     }
 
     pub fn set(&mut self, s: Set, a: &mut App) {
+        self.rolls = None;
         self.view.status.clear();
         self.view.problem = false;
         // Whatever is being typed counts before the page changes under it.
@@ -1974,7 +2138,7 @@ impl Settings {
     pub fn handle(&mut self, m: Msg, a: &mut App) {
         match m {
             Msg::Paint => self.paint(a),
-            Msg::Tick => self.tick(),
+            Msg::Tick => self.tick(a),
             Msg::Late => {
                 self.stop_trying(a);
                 self.again(a);
@@ -2005,6 +2169,16 @@ impl Settings {
             Msg::Leave => {
                 (self.touch.hover, self.touch.down) = (None, None);
                 self.redraw();
+            }
+            // Quicker than the page blends in: the field comes at once and takes the click.
+            Msg::Down(x, y) if self.early(x, y).is_some() => {
+                let field = self.early(x, y);
+                self.old = None;
+                self.place(a);
+                self.invalidate();
+                unsafe {
+                    let _ = SetFocus(field.unwrap_or(self.hwnd));
+                }
             }
             Msg::Down(x, y) => {
                 (self.touch.down, self.down) = self.hit(x, y).map(|i| (i.key, i.act.clone())).unzip();
@@ -2056,13 +2230,24 @@ impl Settings {
     }
 
     fn roll(&mut self, by: f32, a: &mut App) {
-        let to = (self.scroll + by).clamp(0.0, self.most()).round();
-        if to != self.scroll {
-            self.scroll = to;
-            self.place(a);
-            self.tell();
-            self.redraw();
+        let from = self.rolls.unwrap_or(Spring::new(self.scroll));
+        let to = (from.to + by).clamp(0.0, self.most()).round();
+        if to == from.to {
+            return;
         }
+        if self.motion {
+            self.old = None;
+            self.place(a);
+            self.rolls = Some(Spring { to, ..from });
+            if self.ticked.is_none() {
+                self.play();
+            }
+            return;
+        }
+        self.scroll = to;
+        self.place(a);
+        self.tell();
+        self.redraw();
     }
 
     fn key(&mut self, k: u16, mods: u32, a: &mut App) {
@@ -2118,12 +2303,21 @@ impl Settings {
                     if let Some(mut c) = Canvas::new(px, w as u32, STRIP as u32, 0.0, -(y as f32)) {
                         c.clear(Some(back(&a.prefs.theme)));
                         draw(&self.laid, &mut c, self.scroll, self.touch, &a.prefs.theme, &a.text, self.scale, false, &self.logo, &self.knobs);
+                        self.write_fields(&mut c, a);
+                    }
+                    if let Some(o) = self.old.as_ref().filter(|o| o.size.0 == w && y < o.size.1) {
+                        let from = (y * w * 4) as usize;
+                        let n = ((STRIP.min(o.size.1 - y)) * w * 4) as usize;
+                        blend(&mut px[..n], std::slice::from_raw_parts(o.bits.add(from), n), self.blend.at);
                     }
                     let _ = BitBlt(dc, 0, y, w, STRIP.min(ps.rcPaint.bottom - y), mem, 0, 0, SRCCOPY);
                     y += STRIP;
                 }
             }
             let _ = EndPaint(self.hwnd, &ps);
+        }
+        if let Some(o) = &mut self.old {
+            o.new = false;
         }
         a.text.forget_lines();
     }
@@ -2136,6 +2330,14 @@ impl Settings {
                 let _ = DeleteDC(dc);
             }
         }
+    }
+}
+
+/// Mixes the old picture into the new one, which has come `share` of the way.
+fn blend(new: &mut [u8], old: &[u8], share: f32) {
+    let n = (share.clamp(0.0, 1.0) * 256.0) as u32;
+    for (a, b) in new.iter_mut().zip(old) {
+        *a = ((*a as u32 * n + *b as u32 * (256 - n)) >> 8) as u8;
     }
 }
 
@@ -2398,6 +2600,14 @@ mod tests {
         assert_eq!(v.config.voice.sounds.len(), MOST_SOUNDS, "it is still the same name");
         rename(&mut v.config.voice, "Jarvis");
         assert!(v.config.voice.name == "Jarvis" && v.config.voice.sounds.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_only_decides_is_known_as_one() {
+        let offers = Some(Ok(vec![Offer { id: "p/decider:free".into(), free: true, writes: false }, Offer { id: "p/writer".into(), free: true, writes: true }]));
+        let q = |model: &str| Provider { kind: Kind::OpenRouter, url: String::new(), model: model.into(), key: String::new() };
+        assert!(decides(&offers, &q("p/decider:free")));
+        assert!(!decides(&offers, &q("p/writer")) && !decides(&offers, &q("p/unknown")) && !decides(&None, &q("p/decider:free")));
     }
 
     #[test]

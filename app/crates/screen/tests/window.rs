@@ -646,6 +646,29 @@ fn finds_a_new_window_and_closes_only_its_own() {
 }
 
 #[test]
+#[ignore = "takes the front window for a second"]
+fn an_older_window_that_comes_forward_ends_the_wait() {
+    let mut w = Win::open(&[]);
+    w.may_front = true;
+    let mut s = WindowsScreen::new().unwrap();
+    let before: Vec<WindowId> = s.windows().iter().map(|w| w.id).collect();
+    let id = w.id;
+    unsafe { let _ = ShowWindow(w.h(), SW_SHOWMINNOACTIVE); }
+    // Something else brings it up while the wait goes on, as a program does that was running already.
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        WindowsScreen::new().unwrap().act(id, &Action::Activate { window: id }, Way::Front).unwrap();
+    });
+    let start = Instant::now();
+    assert_eq!(s.wait_window(&before, "testwin", 8000, GO), None, "it is not a new window");
+    let took = start.elapsed().as_millis();
+    other.join().unwrap();
+    println!("the wait ended after {took} ms");
+    assert!((600..3000).contains(&took), "{took} ms");
+    assert_eq!(s.front().map(|w| w.id), Some(id));
+}
+
+#[test]
 fn several_workers_at_once() {
     for _ in 0..20 {
         let all: Vec<_> = (0..4).map(|_| std::thread::spawn(|| WindowsScreen::new().map(|mut s| s.windows().len()))).collect();
@@ -840,3 +863,18 @@ fn hooks_ignore_injected_input() {
     assert!(told.is_err());
 }
 
+#[test]
+fn a_picture_of_one_window_and_never_of_a_password() {
+    let w = Win::open(&[]);
+    let mut s = WindowsScreen::new().unwrap();
+    assert!(matches!(s.picture(w.id), Err(ScreenError::Refused(why)) if why.contains("password")));
+    // Hidden, it is not on show any more. The window stays where it is, behind everything else.
+    unsafe { let _ = ShowWindow(w.item(109), SW_HIDE); }
+    let jpeg = s.picture(w.id).unwrap();
+    assert!(jpeg.starts_with("/9j/") && jpeg.len() > 4000, "{} letters", jpeg.len());
+    // To look at it by hand.
+    if let Ok(to) = std::env::var("PICTURE_OUT") {
+        std::fs::write(to, jpeg).unwrap();
+    }
+    assert_eq!(s.picture(0x7fff_1234), Err(ScreenError::Closed));
+}

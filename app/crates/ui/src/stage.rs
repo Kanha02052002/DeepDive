@@ -8,13 +8,22 @@ use crate::spring::Spring;
 use crate::text::Text;
 use crate::theme::{mix, Role, Theme};
 
-const SHAPE: f32 = 20.0;
-const APPEAR: f32 = 24.0;
-const LEAVE: f32 = 48.0;
+const SHAPE: f32 = 18.0;
+const APPEAR: f32 = 21.0;
+const LEAVE: f32 = 36.0;
+/// Under the pointer, pressed, or chosen with the keyboard.
+const FEEL: f32 = 32.0;
+/// Text that is scrolled follows the wheel closely.
+const ROLL: f32 = 26.0;
+/// How far words move when others take their place, and boxes when they go.
+const DRIFT: f32 = 5.0;
+const RETREAT: f32 = 10.0;
 /// Switches and choices, a little calmer than what appears.
 pub const SWITCH: f32 = 20.0;
 /// Lines of a list drop in one after the other, this many seconds apart.
 const LATER: f32 = 0.045;
+/// What takes the place of something else waits this long, until that can hardly be seen.
+const SWAP: f32 = 0.07;
 /// How fast words write themselves.
 const WRITE: f32 = 14.0;
 /// How far a shadow reaches beyond what throws it.
@@ -31,12 +40,19 @@ struct Sprite {
     alpha: Spring,
     /// How far something that can be on is on.
     lit: Spring,
+    /// How far it shows that the pointer is on it, that it is held down, that the keyboard is on it, and that it takes clicks.
+    feel: [Spring; 4],
     leaving: bool,
     /// Seconds until it starts to move.
     wait: f32,
     /// The box it lies in; chips are on their own.
     home: Option<Key>,
+    /// It stands at the right end of its box and goes with that edge. While the box still opens there is no room for it.
+    end: bool,
 }
+
+/// How much of its width a box must have before what stands at its end shows.
+const ROOM: f32 = 0.74;
 
 /// A box, which moves on its own; what lies in it shows as far as the box has opened.
 struct Plate {
@@ -66,7 +82,7 @@ impl Plate {
 
 impl Sprite {
     fn new(item: Item, from: R, alpha: f32) -> Self {
-        let mut s = Self { x: Spring::new(from.x), y: Spring::new(from.y), w: Spring::new(from.w), h: Spring::new(from.h), alpha: Spring::new(alpha), lit: Spring::new(lit(&item.what)), leaving: false, wait: 0.0, home: None, item };
+        let mut s = Self { x: Spring::new(from.x), y: Spring::new(from.y), w: Spring::new(from.w), h: Spring::new(from.h), alpha: Spring::new(alpha), lit: Spring::new(if matches!(item.what, What::Gauge(_)) { 0.0 } else { lit(&item.what) }), feel: [0.0, 0.0, 0.0, ready(&item)].map(Spring::new), leaving: false, wait: 0.0, home: None, end: false, item };
         s.aim();
         s.alpha.to = 1.0;
         s
@@ -76,11 +92,16 @@ impl Sprite {
         (self.x.to, self.y.to, self.w.to, self.h.to) = (r.x, r.y, r.w, r.h);
         self.lit.to = lit(&self.item.what);
     }
+    fn touch(&mut self, t: &Touch) {
+        let on = |k: Option<Key>| (k == Some(self.item.key) && !self.leaving) as u8 as f32;
+        let to = [on(t.hover), on(t.down), on(t.focus), ready(&self.item)];
+        self.feel.iter_mut().zip(to).for_each(|(s, to)| s.to = to);
+    }
     fn at(&self) -> R {
         R::new(self.x.at, self.y.at, self.w.at, self.h.at)
     }
-    fn all(&mut self) -> [&mut Spring; 6] {
-        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.alpha, &mut self.lit]
+    fn all(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.alpha, &mut self.lit].into_iter().chain(&mut self.feel)
     }
 }
 
@@ -92,11 +113,17 @@ fn knob(way: f32, size: f32, on: f32) -> (f32, f32) {
     (from, (size + more).min(way - from))
 }
 
-/// 1 for a switch or choice that is on.
+/// 1 for what takes clicks.
+fn ready(i: &Item) -> f32 {
+    !i.off as u8 as f32
+}
+
+/// 1 for a switch or choice that is on, and how full something is that fills up.
 pub fn lit(w: &What) -> f32 {
     match w {
         What::Button { look: Look::Switch(true) | Look::Toggle(true) | Look::Pick(true) | Look::Nav(_, true), .. } => 1.0,
-        What::Chip { on: true, .. } => 1.0,
+        What::Button { look: Look::Mode(true) | Look::Value(true), .. } | What::Chip { on: true, .. } | What::Send(true) => 1.0,
+        What::Gauge(share) | What::Progress(share) | What::Bubble { share, .. } => share.clamp(0.0, 1.0),
         _ => 0.0,
     }
 }
@@ -143,10 +170,19 @@ impl Stage {
 
     /// Starts moving towards `scene`, or shows it at once when `motion` is off.
     pub fn show(&mut self, scene: Scene, place: f32, scale: f32, motion: bool) {
-        let glide = motion && !self.fresh && scale == self.scale && place == self.place;
+        let glide = motion && (self.fresh || scale == self.scale && place == self.place);
         (self.scale, self.place, self.motion, self.fresh) = (scale, place, motion, false);
         self.mark.aim(scene.says);
         self.boxes(&scene.cards);
+        // What leaves a box that stays goes along with it on the way out, with the edge it stands at.
+        let was = std::mem::take(&mut self.scene.cards);
+        let along = |s: &mut Sprite| {
+            let find = |all: &[Card]| all.iter().find(|c| Some(c.key) == s.home).map(|c| c.at);
+            if let (Some(a), Some(b)) = (find(&was), find(&scene.cards)) {
+                s.x.to += if s.end { b.right() - a.right() } else { b.x - a.x };
+                s.y.to += b.y - a.y;
+            }
+        };
         let old = std::mem::take(&mut self.sprites);
         let (mut kept, mut gone): (Vec<_>, Vec<_>) = old.into_iter().partition(|s| !s.leaving);
         for item in &scene.items {
@@ -160,14 +196,15 @@ impl Stage {
             let (x, y) = (seen.x + seen.w / 2.0, seen.y + seen.h / 2.0);
             let home = scene.cards.iter().find(|c| c.at.has(x, y)).map(|c| c.key);
             let plates = &self.plates;
+            let ends = matches!(item.what, What::Button { .. } | What::Tap { .. } | What::Send(_)) && scene.cards.iter().any(|c| Some(c.key) == home && x > c.at.x + c.at.w / 2.0);
             let fresh = || {
                 let mut s = Sprite::new(item.clone(), item.at, 0.0);
+                s.end = ends;
                 if let Some(p) = plates.iter().find(|p| Some(p.card.key) == home) {
                     // It moves along with the box from the first moment: with its right edge when it stands there.
                     let (to, now) = (p.card.at, p.now());
-                    let end = matches!(item.what, What::Button { .. } | What::Tap { .. }) && x > to.x + to.w / 2.0;
-                    s.x.at = item.at.x + if end { now.right() - to.right() } else { now.x - to.x };
-                    s.x.speed = p.at[0].speed + if end { p.at[2].speed } else { 0.0 };
+                    s.x.at = item.at.x + if ends { now.right() - to.right() } else { now.x - to.x };
+                    s.x.speed = p.at[0].speed + if ends { p.at[2].speed } else { 0.0 };
                     s.y.at = item.at.y + now.y - to.y;
                     s.y.speed = p.at[1].speed;
                 }
@@ -177,16 +214,19 @@ impl Stage {
                 Some(mut s) if fades(&s.item.what, &item.what) => {
                     s.leaving = true;
                     s.alpha.to = 0.0;
+                    along(&mut s);
+                    let mut new = Sprite { wait: SWAP, ..fresh() };
+                    // The old words go first, or neither could be read, and the new ones follow them up.
+                    if matches!((&s.item.what, &item.what), (What::Text { .. }, What::Text { .. })) {
+                        (s.y.to, new.y.at) = (s.y.to - DRIFT * scale, new.y.at + DRIFT * scale);
+                    }
                     gone.push(s);
-                    // The old words go first, or neither could be read.
-                    Sprite { wait: LATER, ..fresh() }
+                    new
                 }
                 Some(mut s) => {
                     s.item = item.clone();
                     s.aim();
                     if item.clip.is_some() {
-                        // Scrolled text has to follow the wheel exactly.
-                        s.y.jump(item.at.y);
                         s.h.jump(item.at.h);
                     }
                     s
@@ -200,10 +240,19 @@ impl Stage {
                     if matches!(item.what, What::Words { .. }) {
                         (self.said, self.rolled) = (Spring::new(0.0), Spring::new(0.0));
                     }
-                    Sprite { wait: if kept.is_empty() { 0.0 } else { LATER }, ..fresh() }
+                    // The same words, now as the hint in the box: nothing goes, only the colour changes.
+                    let hint = if let What::Field { hint, .. } = &item.what { Some(hint) } else { None };
+                    let same = kept.iter().find(|s| matches!(&s.item.what, What::Text { lines, .. } if lines.len() == 1 && Some(&lines[0]) == hint));
+                    if let Some(was) = same {
+                        let mut new = Sprite { wait: 0.0, ..fresh() };
+                        new.alpha.at = was.alpha.at;
+                        new
+                    } else {
+                        Sprite { wait: if kept.is_empty() { 0.0 } else { SWAP }, ..fresh() }
+                    }
                 }
             };
-            new.home = home;
+            (new.home, new.end) = (home, ends);
             if let What::Words { lines, ends, lead, .. } = &item.what {
                 self.said.to = ends.last().copied().unwrap_or(0.0);
                 if self.said.at > self.said.to {
@@ -214,6 +263,11 @@ impl Stage {
             self.sprites.push(new);
         }
         for mut s in kept {
+            // What lay in a box that goes, goes with it.
+            if s.home.is_none_or(|h| !scene.cards.iter().any(|c| c.key == h)) {
+                s.y.to -= RETREAT * scale;
+            }
+            along(&mut s);
             s.leaving = true;
             s.alpha.to = 0.0;
             gone.push(s);
@@ -242,6 +296,10 @@ impl Stage {
             self.plates.push(Plate::new(*card, from));
         }
         for p in self.plates.iter_mut().filter(|p| !cards.iter().any(|c| c.key == p.card.key)) {
+            if !p.leaving {
+                p.card.at.y -= RETREAT * k;
+                p.at[1].to = p.card.at.y;
+            }
             (p.alpha.to, p.leaving) = (0.0, true);
         }
     }
@@ -253,6 +311,7 @@ impl Stage {
 
     /// Jumps to where everything was going.
     pub fn finish(&mut self) {
+        self.touched();
         self.sprites.retain(|s| !s.leaving);
         self.plates.retain(|p| !p.leaving);
         self.sprites.iter_mut().for_each(|s| s.wait = 0.0);
@@ -260,24 +319,34 @@ impl Stage {
         self.mark.finish();
     }
 
+    fn touched(&mut self) {
+        let t = self.touch;
+        self.sprites.iter_mut().for_each(|s| s.touch(&t));
+    }
+
     /// Moves everything on by `dt` seconds. False once nothing moves any more.
     pub fn tick(&mut self, dt: f32) -> bool {
+        self.touched();
         if !self.motion {
+            self.sprites.iter_mut().flat_map(|s| &mut s.feel).for_each(|s| s.jump(s.to));
             return false;
         }
         for p in &mut self.plates {
             p.at.iter_mut().for_each(|s| s.step(dt, SHAPE));
-            p.alpha.step(dt, if p.leaving { 34.0 } else { APPEAR });
+            p.alpha.step(dt, if p.leaving { 27.0 } else { APPEAR });
         }
         for s in &mut self.sprites {
             s.wait -= dt;
-            let waits = s.wait > 0.0 && !s.leaving;
+            let tight = s.end && s.alpha.at < 0.02 && self.plates.iter().any(|p| Some(p.card.key) == s.home && p.at[2].at < ROOM * p.at[2].to);
+            let waits = (s.wait > 0.0 || tight) && !s.leaving;
             if waits && s.home.is_none() {
                 continue;
             }
-            for v in [&mut s.x, &mut s.y, &mut s.w, &mut s.h] {
+            for v in [&mut s.x, &mut s.w, &mut s.h] {
                 v.step(dt, SHAPE);
             }
+            s.y.step(dt, if s.item.clip.is_some() { ROLL } else { SHAPE });
+            s.feel.iter_mut().for_each(|f| f.step(dt, FEEL));
             if waits {
                 continue;
             }
@@ -295,7 +364,12 @@ impl Stage {
     pub fn still(&self) -> bool {
         !self.motion || self.mark.still() && self.said.still() && self.rolled.still()
             && self.plates.iter().all(|p| !p.leaving && p.alpha.still() && p.at.iter().all(Spring::still))
-            && self.sprites.iter().all(|s| !s.leaving && [s.x, s.y, s.w, s.h, s.alpha, s.lit].iter().all(|v| v.still()))
+            && self.sprites.iter().all(|s| !s.leaving && [s.x, s.y, s.w, s.h, s.alpha, s.lit].iter().chain(&s.feel).all(|v| v.still()))
+    }
+
+    /// The island is where it belongs, to the eye.
+    pub fn arrived(&self) -> bool {
+        self.plates.iter().filter(|p| p.card.key.0 == "pill").all(|p| p.at.iter().all(|s| (s.at - s.to).abs() < 0.5))
     }
 
     /// Nothing is on show, so no window is needed.
@@ -364,9 +438,9 @@ impl Stage {
     }
 
     fn sprite(&self, c: &mut Canvas, s: &Sprite, alpha: f32, theme: &Theme, text: &Text) {
-        let touch = if s.leaving { Touch::default() } else { self.touch };
-        let extra = Extra { mark: Some(&self.mark), said: (self.said.at, self.rolled.at), scale: self.scale, lit: s.lit.at };
-        draw_item(c, &s.item, s.at(), s.alpha.at * alpha, touch, theme, text, &extra);
+        let [hover, press, focus, ready] = s.feel.map(|f| f.at.clamp(0.0, 1.0));
+        let extra = Extra { mark: Some(&self.mark), said: (self.said.at, self.rolled.at), scale: self.scale, lit: s.lit.at, hover, press, focus, ready };
+        draw_item(c, &s.item, s.at(), s.alpha.at * alpha, theme, text, &extra);
     }
 
     /// Everything that throws a shadow, how deep it lies and how strongly it shows.
@@ -402,6 +476,19 @@ pub struct Extra<'a> {
     pub scale: f32,
     /// See `lit`; between 0 and 1 on the way.
     pub lit: f32,
+    /// See `Sprite::feel`; the same.
+    pub hover: f32,
+    pub press: f32,
+    pub focus: f32,
+    pub ready: f32,
+}
+
+impl Extra<'_> {
+    /// For what does not move by itself.
+    pub fn still(item: &Item, touch: &Touch, scale: f32, lit: f32) -> Self {
+        let on = |k: Option<Key>| (k == Some(item.key)) as u8 as f32;
+        Self { mark: None, said: (0.0, 0.0), scale, lit, hover: on(touch.hover), press: on(touch.down), focus: on(touch.focus), ready: ready(item) }
+    }
 }
 
 /// An icon beside words grows with them.
@@ -410,11 +497,12 @@ pub fn icon_size(line: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, theme: &Theme, text: &Text, extra: &Extra) {
+pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, theme: &Theme, text: &Text, extra: &Extra) {
     let col = |r| theme.get(r);
     let px = |n: f32| (n * extra.scale).round();
-    let (hover, down) = (touch.hover == Some(item.key) && !item.off, touch.down == Some(item.key) && !item.off);
-    let lift = if down { 0.0 } else if hover { 0.12 } else { 0.0 };
+    let (hover, on) = (extra.hover * extra.ready, extra.lit.clamp(0.0, 1.0));
+    let press = extra.press * extra.ready;
+    let lift = 0.12 * hover * (1.0 - press);
     let hc = theme.high_contrast;
     let (card, near) = extra.mark.map_or(Kind::Dots, |m| m.kind).round();
     let radius = px(near);
@@ -430,44 +518,26 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
             }
         }
         What::Button { label, font, look } => {
-            let mut alpha = alpha;
-            if item.off {
-                alpha *= 0.45;
-            }
-            let (back, ink) = match look {
-                Look::Main => (Some(mix(col(Role::Run), col(Role::OnRun), lift * 1.6)), Role::OnRun),
-                // In high contrast every surface is the same colour and only the outline marks a button.
-                Look::Plain if theme.high_contrast => (Some(if hover { col(Role::Accent) } else { col(Role::Button) }), if hover { Role::OnAccent } else { Role::Text }),
-                Look::Plain => (Some(mix(col(Role::Button), col(Role::Text), lift)), Role::Text),
-                Look::Value(open) => (Some(if *open && !hc { col(Role::Button) } else { mix(col(Role::Back), col(Role::Text), lift * 0.6) }), Role::Text),
-                Look::Nav(_, on) => (on.then(|| col(Role::Raised)).or(hover.then(|| mix(col(Role::Back), col(Role::Raised), 0.6))), if *on || hover { Role::Text } else { Role::Soft }),
-                Look::Toggle(_) => (hover.then(|| mix(col(Role::Raised), col(Role::Button), 0.5)), Role::Text),
-                Look::Quiet | Look::Switch(_) => (None, if hover { Role::Text } else { Role::Soft }),
-                Look::Mode(_) | Look::Count if hc => (hover.then(|| col(Role::Accent)), if hover { Role::OnAccent } else { Role::Text }),
-                Look::Mode(true) => (Some(col(Role::Button)), Role::Text),
-                Look::Mode(_) | Look::Count => (hover.then(|| col(Role::Button)), if hover { Role::Text } else { Role::Soft }),
-                Look::Pick(true) => (Some(col(Role::Button)), Role::Text),
-                Look::Pick(false) => (hover.then(|| mix(col(Role::Raised), col(Role::Button), 0.6)), if hover { Role::Text } else { Role::Soft }),
+            let alpha = alpha * (0.45 + 0.55 * extra.ready);
+            // Its surface, how much of that shows, and the words. In high contrast every surface has the same colour, so there
+            // only the outline marks a button.
+            let (soft, words, more) = (col(Role::Soft), col(Role::Text), on.max(hover));
+            let (back, shows, ink) = match look {
+                Look::Main => (mix(col(Role::Run), col(Role::OnRun), lift * 1.6), 1.0, col(Role::OnRun)),
+                Look::Plain if hc => (mix(col(Role::Button), col(Role::Accent), hover), 1.0, mix(words, col(Role::OnAccent), hover)),
+                Look::Plain => (mix(col(Role::Button), words, lift), 1.0, words),
+                Look::Value(_) => (mix(mix(col(Role::Back), words, lift * 0.6), col(Role::Button), if hc { 0.0 } else { on }), 1.0, words),
+                Look::Nav(..) => (mix(mix(col(Role::Back), col(Role::Raised), 0.6), col(Role::Raised), on), more, mix(soft, words, more)),
+                Look::Toggle(_) => (mix(col(Role::Raised), col(Role::Button), 0.5), hover, words),
+                Look::Quiet | Look::Switch(_) => (soft, 0.0, mix(soft, words, hover)),
+                Look::Mode(_) | Look::Count if hc => (col(Role::Accent), hover, mix(words, col(Role::OnAccent), hover)),
+                Look::Mode(_) | Look::Count => (col(Role::Button), more, mix(soft, words, more)),
+                Look::Pick(_) => (mix(mix(col(Role::Raised), col(Role::Button), 0.6), col(Role::Button), on), more, mix(soft, words, more)),
             };
-            // What is chosen fades from one to the other.
-            let on = extra.lit.clamp(0.0, 1.0);
-            let chosen = match look {
-                Look::Nav(..) => Some(col(Role::Raised)),
-                Look::Pick(_) => Some(col(Role::Button)),
-                _ => None,
-            };
-            if let (Some(b), false) = (chosen, hc) {
-                let is = matches!(look, Look::Nav(_, true) | Look::Pick(true));
-                if let Some(under) = back.filter(|_| !is && on < 1.0) {
-                    c.round(at, radius, under, alpha * (1.0 - on));
-                }
-                if on > 0.0 {
-                    c.round(at, radius, b, alpha * on);
-                }
-            } else if let Some(b) = back {
-                c.round(at, radius, b, alpha);
-                if theme.high_contrast {
-                    c.outline(at, radius, px(1.0).max(1.0), col(Role::Text), alpha);
+            if shows > 0.0 {
+                c.round(at, radius, back, alpha * shows);
+                if hc {
+                    c.outline(at, radius, px(1.0).max(1.0), words, alpha * shows);
                 }
             }
             let line = text.line(*font);
@@ -505,7 +575,7 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
                 }
                 Look::Nav(icon, _) => {
                     let z = icon_size(line);
-                    icons::draw(c, *icon, R::new(at.x + px(10.0), at.y + ((at.h - z) / 2.0).round(), z, z), col(ink), alpha);
+                    icons::draw(c, *icon, R::new(at.x + px(10.0), at.y + ((at.h - z) / 2.0).round(), z, z), ink, alpha);
                     x = at.x + px(20.0) + z;
                 }
                 Look::Value(open) => {
@@ -516,9 +586,9 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
                 }
                 _ => {}
             }
-            c.text(&m, x, y, col(ink), alpha, item.clip);
+            c.text(&m, x, y, ink, alpha, item.clip);
             for (i, r) in rows.iter().enumerate().skip(1) {
-                c.text(&text.mask(r, *font), x, y + line * i as f32, col(ink), alpha, item.clip);
+                c.text(&text.mask(r, *font), x, y + line * i as f32, ink, alpha, item.clip);
             }
         }
         What::Mark => {
@@ -557,40 +627,39 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
             c.text(&text.mask(hint, *font), x, y, col(Role::Soft), alpha, None);
         }
         What::Tap { icon, .. } => {
-            let mut ink = Role::Soft;
-            if hover {
-                c.round(at, radius, if hc { col(Role::Accent) } else { col(Role::Button) }, alpha);
-                ink = if hc { Role::OnAccent } else { Role::Text };
-            } else if hc {
-                ink = Role::Text;
+            let ink = if hc { mix(col(Role::Text), col(Role::OnAccent), hover) } else { mix(col(Role::Soft), col(Role::Text), hover) };
+            if hover > 0.0 {
+                c.round(at.grow(-px(1.0) * press), radius, col(if hc { Role::Accent } else { Role::Button }), alpha * hover);
             }
             let z = (at.w * 0.5).round().max(px(16.0));
-            icons::draw(c, *icon, R::new(at.x + ((at.w - z) / 2.0).round(), at.y + ((at.h - z) / 2.0).round(), z, z), col(ink), alpha);
+            icons::draw(c, *icon, R::new(at.x + ((at.w - z) / 2.0).round(), at.y + ((at.h - z) / 2.0).round(), z, z), ink, alpha);
         }
+        What::Send(_) => send(c, at, on, hover, press, theme, alpha),
         What::Icon(i, role) => icons::draw(c, *i, at, col(*role), alpha),
         What::Dot(role) => c.round(at, if near < 10.0 { 0.0 } else { at.w / 2.0 }, if *role == Role::Accent { theme.mark() } else { col(*role) }, alpha),
         What::Rule => c.round(at, 0.0, col(Role::Line), alpha),
-        What::Gauge(used) => {
+        What::Gauge(_) => {
             // In steps, so that it looks like the rest of the display.
             let (wide, step) = (px(4.0), px(6.0));
             let n = ((at.w + step - wide) / step).floor() as usize;
             for i in 0..n {
-                let on = (i as f32) < used * n as f32;
-                c.square(R::new(at.x + i as f32 * step, at.y, wide, at.h), if on { theme.mark() } else { mix(col(Role::Button), col(Role::Text), if hc { 0.3 } else { 0.0 }) }, alpha);
+                let full = (on * n as f32 - i as f32).clamp(0.0, 1.0);
+                let empty = mix(col(Role::Button), col(Role::Text), if hc { 0.3 } else { 0.0 });
+                c.square(R::new(at.x + i as f32 * step, at.y, wide, at.h), mix(empty, theme.mark(), full), alpha);
             }
         }
-        What::Progress(share) => cells(c, at.x, at.y, *share, extra.scale, theme, alpha),
-        What::Bubble { share, count, font } => {
-            float(c, at, chip, if hover { col(Role::Button) } else { col(Role::Back) }, theme, extra.scale, alpha);
+        What::Progress(_) => cells(c, at.x, at.y, on, extra.scale, theme, alpha),
+        What::Bubble { count, font, .. } => {
+            float(c, at, chip, mix(col(Role::Back), col(Role::Button), hover), theme, extra.scale, alpha);
             let h = px(4.0) * 3.0 - px(1.0);
-            cells(c, at.x + px(12.0), at.y + ((at.h - h) / 2.0).round(), *share, extra.scale, theme, alpha);
+            cells(c, at.x + px(12.0), at.y + ((at.h - h) / 2.0).round(), on, extra.scale, theme, alpha);
             c.text(&text.mask(count, *font), at.x + px(64.0), at.y + ((at.h - text.line(*font)) / 2.0).round(), col(Role::Text), alpha, None);
         }
         What::Entry { name, help, on, font, small } => {
-            if hover {
-                c.round(at, radius, if hc { col(Role::Accent) } else { col(Role::Button) }, alpha);
+            if hover > 0.0 {
+                c.round(at, radius, if hc { col(Role::Accent) } else { col(Role::Button) }, alpha * hover);
             }
-            let ink = |r| if hc && hover { col(Role::OnAccent) } else { col(r) };
+            let ink = |r| if hc { mix(col(r), col(Role::OnAccent), hover) } else { col(r) };
             let (line, low) = (text.line(*font), text.line(*small));
             let high = line + if help.is_empty() { 0.0 } else { low };
             let y = at.y + ((at.h - high) / 2.0).round();
@@ -603,8 +672,7 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
             c.text(&text.mask(help, *small), x, y + line, ink(Role::Soft), alpha, Some(at));
         }
         What::Chip { number, name, tail, font, small, .. } => {
-            let on = extra.lit.clamp(0.0, 1.0);
-            let plain = if hover && item.act.is_some() && !hc { col(Role::Button) } else { col(Role::Back) };
+            let plain = mix(col(Role::Back), col(Role::Button), if item.act.is_some() && !hc { hover } else { 0.0 });
             let own = |r| mix(col(r), if r == Role::Text { col(Role::OnRun) } else { mix(col(Role::OnRun), col(Role::Run), 0.25) }, on);
             float(c, at, chip, mix(plain, col(Role::Run), on), theme, extra.scale, alpha);
             let (line, low) = (text.line(*font), text.line(*small));
@@ -629,13 +697,13 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, touch: Touch, t
         }
         What::Thumb => c.round(at, at.w / 2.0, col(Role::Soft), alpha * 0.6),
     }
-    if touch.focus == Some(item.key) && item.act.is_some() {
+    if extra.focus > 0.0 && item.act.is_some() {
         let w = px(2.0).max(2.0);
         let r = match item.what {
             What::Hit(_) | What::Chip { .. } | What::Bubble { .. } | What::Entry { .. } => at.grow(-2.0 * w),
             _ => at.grow(w),
         };
-        c.outline(r, radius, w, col(if matches!(item.what, What::Chip { on: true, .. }) { Role::OnRun } else { Role::Text }), alpha);
+        c.outline(r, radius, w, col(if matches!(item.what, What::Chip { on: true, .. }) { Role::OnRun } else { Role::Text }), alpha * extra.focus);
     }
 }
 
@@ -646,12 +714,40 @@ fn float(c: &mut Canvas, at: R, round: f32, back: [u8; 3], theme: &Theme, scale:
     c.outline(at, round, (rim * scale).round().max(1.0), theme.get(Role::Line), alpha);
 }
 
+/// An arrow up, 7 by 9, a number for each row.
+const UP: [u8; 9] = [0b0001000, 0b0011100, 0b0111110, 0b1101011, 0b0001000, 0b0001000, 0b0001000, 0b0001000, 0b0001000];
+
+/// The button that sends, in the same dots as the pointer: 15 by 15 of them, with stepped corners.
+fn send(c: &mut Canvas, at: R, on: f32, hover: f32, press: f32, theme: &Theme, alpha: f32) {
+    let (hc, side) = (theme.high_contrast, (at.w * 0.94).round() - 2.0 * press);
+    let (x0, y0) = (at.x + (at.w - side) / 2.0, at.y + (at.h - side) / 2.0);
+    // Every edge lies on a whole pixel, so that no lines show between the dots.
+    let edge = |from: f32, n: f32| (from + side * n / 15.0).round();
+    let cell = |x: f32, y: f32, w: f32, h: f32| R::new(edge(x0, x), edge(y0, y), edge(x0, x + w) - edge(x0, x), edge(y0, y + h) - edge(y0, y));
+    let (full, words) = (theme.mark(), theme.get(Role::Text));
+    let back = mix(mix(theme.get(Role::Button), full, on), words, 0.12 * hover * (1.0 - press));
+    let on_full = theme.get(if full == theme.get(Role::Accent) { Role::OnAccent } else { Role::Back });
+    let ink = mix(theme.get(if hc { Role::Text } else { Role::Soft }), on_full, on);
+    for (y, h, cut) in [(0.0, 1.0, 2.0), (1.0, 1.0, 1.0), (2.0, 11.0, 0.0), (13.0, 1.0, 1.0), (14.0, 1.0, 2.0)] {
+        c.square(cell(cut, y, 15.0 - 2.0 * cut, h), if hc && on < 1.0 { mix(theme.get(Role::Text), full, on) } else { back }, alpha);
+        if hc && on < 1.0 && h > 1.0 {
+            c.square(cell(1.0, 1.0, 13.0, 13.0), back, alpha * (1.0 - on));
+        }
+    }
+    for (j, row) in UP.iter().enumerate() {
+        for i in (0..7).filter(|i| row >> (6 - i) & 1 == 1) {
+            c.square(cell(4.0 + i as f32, 3.0 + j as f32 - press, 1.0, 1.0), ink, alpha);
+        }
+    }
+}
+
 /// Three rows of dots that fill up from the left.
 fn cells(c: &mut Canvas, x: f32, y: f32, share: f32, scale: f32, theme: &Theme, alpha: f32) {
     let (step, dot) = ((4.0 * scale).round(), (3.0 * scale).round());
     for i in 0..33 {
         let (row, column) = (i % 3, i / 3);
-        let (ink, a) = if (column as f32 + 0.5) / 11.0 < share { (theme.mark(), 1.0) } else { (theme.get(Role::Soft), 0.4) };
+        let full = (share * 11.0 - column as f32).clamp(0.0, 1.0);
+        let (ink, a) = (mix(theme.get(Role::Soft), theme.mark(), full), 0.4 + 0.6 * full);
         c.square(R::new(x + column as f32 * step, y + row as f32 * step, dot, dot), ink, a * alpha);
     }
 }
@@ -773,6 +869,75 @@ mod tests {
         s.show(layout(&state("rest"), &hide, &text), 0.5, 1.0, true);
         assert!(!s.gone(), "it fades, it does not vanish");
         assert!(settle(&mut s) < 0.6 && s.gone());
+    }
+
+    /// The whole picture over a plain ground, always the same part of the screen.
+    fn seen(s: &Stage, text: &Text) -> Vec<u8> {
+        let (w, h) = (900, 620);
+        let mut px = vec![0u8; w * h * 4];
+        s.draw(&mut Canvas::new(&mut px, w as u32, h as u32, 450.0, 30.0).unwrap(), &Theme::default(), text);
+        px
+    }
+
+    fn apart(a: &[u8], b: &[u8]) -> f32 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>() as f32
+    }
+
+    #[test]
+    fn nothing_jumps_from_one_state_to_the_next() {
+        let ways = [
+            ("rest", "typing"), ("typing", "typing a name"), ("typing", "typing with the menu"), ("typing with the menu", "typing"), ("typing a name", "thinking"), ("thinking", "working"), ("working", "done"),
+            ("working", "problem"), ("thinking", "reply"), ("reply", "typing after a reply"), ("typing after a reply", "typing more after a reply"), ("done", "rest"), ("rest", "disks"), ("disks", "rest"),
+            ("working", "asking for another app"), ("asking for another app", "working"), ("listening", "thinking"), ("rest", "listening"),
+        ];
+        // Several at once, because every frame is drawn in full.
+        let worst = std::thread::scope(|t| {
+            let parts: Vec<_> = ways.chunks(5).map(|ways| t.spawn(move || ways.iter().map(|w| [false, true].map(|near| biggest(w, near))).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).flatten().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+        });
+        println!("the worst of all: {worst:?}");
+        assert!(worst.0 < 0.2, "{worst:?}");
+    }
+
+    /// The largest part of all the movement between two states that a single frame does. A spring alone comes to about a tenth.
+    fn biggest((from, to): &(&str, &str), near: bool) -> (f32, String) {
+        let (text, env) = (Text::new(), Env { near, ..ENV });
+        let mut s = Stage::new();
+        s.show(layout(&state(from), &env, &text), 0.5, 1.0, true);
+        (0..90).for_each(|_| { s.tick(1.0 / 60.0); });
+        let mut last = seen(&s, &text);
+        s.show(layout(&state(to), &env, &text), 0.5, 1.0, true);
+        let steps: Vec<f32> = (0..36).map(|_| {
+            s.tick(1.0 / 60.0);
+            let now = seen(&s, &text);
+            let step = apart(&last, &now);
+            last = now;
+            step
+        }).collect();
+        let (n, most) = steps.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let share = most / steps.iter().sum::<f32>();
+        println!("{from} to {to}, near {near}: frame {n} does the most, {:.0}% of it", share * 100.0);
+        (share, format!("{from} to {to}, frame {n}"))
+    }
+
+    #[test]
+    fn what_the_pointer_touches_lights_up_slowly() {
+        let text = Text::new();
+        for (name, key) in [("typing", "mic"), ("typing", "menu"), ("done", "close"), ("asking", "yes"), ("typing a name", "send")] {
+            let mut s = Stage::new();
+            s.show(layout(&state(name), &ENV, &text), 0.5, 1.0, true);
+            (0..90).for_each(|_| { s.tick(1.0 / 60.0); });
+            let first = seen(&s, &text);
+            s.touch.hover = s.scene.items.iter().find(|i| i.key.0 == key).map(|i| i.key);
+            assert!(s.touch.hover.is_some(), "{name} has no {key}");
+            let frames: Vec<_> = (0..30).map(|_| { s.tick(1.0 / 60.0); seen(&s, &text) }).collect();
+            // The mark may go on by itself, so only this item counts.
+            let at = s.item(s.touch.hover.unwrap()).unwrap().at;
+            let part = |p: &[u8]| -> Vec<u8> { (at.y as usize + 30..at.bottom() as usize + 30).flat_map(|y| p[(y * 900 + (at.x + 450.0) as usize) * 4..(y * 900 + (at.right() + 450.0) as usize) * 4].to_vec()).collect() };
+            let all = apart(&part(&first), &part(&frames[29]));
+            assert!(all > 0.0, "{name}: {key} does not answer the pointer");
+            assert!(apart(&part(&first), &part(&frames[0])) < all * 0.45, "{name}: {key} lights up at once");
+        }
     }
 
     #[test]

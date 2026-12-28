@@ -128,6 +128,14 @@ pub fn states() -> Vec<(&'static str, Story)> {
     m.apply(Event::Reply { job: 1, text: "Here is what changed since the last time, with the newest first and one line for each. ".repeat(24), last: true }, 0);
     m.apply(Event::Finished { job: 1, ok: true, can_undo: 0 }, 0);
     all.push(("reply long", m));
+    for (long, typed) in [(1, ""), (1, "open the"), (24, "open the")] {
+        let mut m = run(Mode::Preview, 1, 1, "");
+        m.apply(Event::Reply { job: 1, text: "Movies holds 12 films and 3 folders. The newest one is from Friday. ".repeat(long), last: true }, 0);
+        m.apply(Event::Finished { job: 1, ok: true, can_undo: 0 }, 0);
+        m.act(Act::Open, 0);
+        m.type_in(typed);
+        all.push((if typed.is_empty() { "typing after a reply" } else if long == 1 { "typing more after a reply" } else { "typing after a long reply" }, m));
+    }
     let mut m = run(Mode::Live, 1, 1, "");
     m.apply(Event::Reply { job: 1, text: "Which one do you mean: \"Studio One\" or \"Studio Two\"?".into(), last: true }, 0);
     m.apply(Event::Finished { job: 1, ok: true, can_undo: 0 }, 0);

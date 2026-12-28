@@ -68,6 +68,7 @@ fn programs() -> Vec<(String, u64)> {
 pub fn fact(f: Fact) -> Result<String, ScreenError> {
     let unknown = || ScreenError::Failed("Windows did not say".into());
     Ok(match f {
+        Fact::Time => deepdive_types::trace::clock(),
         Fact::Disks => {
             let one = |d: String| {
                 let (mut free, mut all) = (0u64, 0u64);

@@ -207,7 +207,7 @@ impl Model for Bundled {
     }
 
     fn skills(&self) -> Skills {
-        Skills { plans: !small(&self.0.name()), local: true }
+        Skills { plans: !small(&self.0.name()), local: true, sees: false }
     }
 
     fn choose(&self, request: &str, window: &str, options: &[String]) -> Result<Choice, ModelError> {

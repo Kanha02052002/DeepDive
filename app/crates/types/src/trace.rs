@@ -18,7 +18,7 @@ const MOST: u64 = 8 << 20;
 struct Clock {
     year: u16,
     month: u16,
-    _weekday: u16,
+    weekday: u16,
     day: u16,
     hour: u16,
     minute: u16,
@@ -35,6 +35,15 @@ fn now() -> Clock {
     let mut c = Clock::default();
     unsafe { GetLocalTime(&mut c) };
     c
+}
+
+/// "It is 21:12 on Monday, 28 December 2026."
+pub fn clock() -> String {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let c = now();
+    let of = |all: &[&'static str], n: usize| all.get(n).copied().unwrap_or("");
+    format!("It is {}:{:02} on {}, {} {} {}.", c.hour, c.minute, of(&DAYS, c.weekday as usize), c.day, of(&MONTHS, (c.month as usize).wrapping_sub(1)), c.year)
 }
 
 pub fn folder() -> PathBuf {

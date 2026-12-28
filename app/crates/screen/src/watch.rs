@@ -29,14 +29,19 @@ pub fn takeovers() -> u32 {
 }
 
 const ESC_MS: u32 = 600;
-const MOVED: i32 = 25;
+/// Someone who takes the mouse to do something moves it further than this; a hand that only rests on it does not.
+const MOVED: i32 = 120;
 const PAUSE_MS: u32 = 500;
 const FOREGROUND: u32 = WM_APP + 1;
+const NEITHER: usize = 0;
+const BOTH: usize = 1;
+const KEYS: usize = 2;
 
 /// Decides what counts. It remembers whether the last key was Esc and never which other key it was.
 #[derive(Default)]
 struct Person {
     foreground: bool,
+    mouse: bool,
     told: bool,
     esc: Option<u32>,
     from: Option<(i32, i32)>,
@@ -45,7 +50,12 @@ struct Person {
 
 impl Person {
     fn foreground(&mut self, on: bool) {
-        *self = Self { foreground: on, esc: self.esc, ..Self::default() };
+        *self = Self { foreground: on, mouse: on, esc: self.esc, ..Self::default() };
+    }
+
+    /// Keys go on counting as before.
+    fn only_keys(&mut self) {
+        (self.mouse, self.told, self.from) = (false, false, None);
     }
 
     fn once(&mut self, what: Takeover) -> Option<Takeover> {
@@ -72,6 +82,9 @@ impl Person {
     }
 
     fn mouse(&mut self, at: (i32, i32), movement: bool, ours: bool, time: u32) -> Option<Takeover> {
+        if !self.mouse {
+            return None;
+        }
         if ours {
             // DeepDive moved the pointer; measure the person's movement from its new place.
             self.from = None;
@@ -153,8 +166,8 @@ pub fn watch_person(on: Box<dyn Fn(Takeover) + Send>) -> PersonWatch {
         let mut mouse = None;
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if m.message == FOREGROUND {
-                let on = m.wParam.0 != 0;
-                HERE.with_borrow_mut(|w| w.iter_mut().for_each(|w| w.person.foreground(on)));
+                let on = m.wParam.0 == BOTH;
+                HERE.with_borrow_mut(|w| w.iter_mut().for_each(|w| if m.wParam.0 == KEYS { w.person.only_keys() } else { w.person.foreground(on) }));
                 if let Some(h) = mouse.take() {
                     let _ = UnhookWindowsHookEx(h);
                 }
@@ -180,10 +193,20 @@ impl PersonWatch {
     /// While on, the mouse and any key count as well, not only Esc twice. Each call starts afresh and
     /// reports at most one mouse or key takeover.
     pub fn foreground(&self, on: bool) {
+        self.count(if on { BOTH } else { NEITHER });
+    }
+
+    /// While DeepDive only waits, reads or thinks, there is nothing the mouse could get in the way of. Keys count on: what is
+    /// being typed must not end up in the window that comes to the front next.
+    pub fn only_keys(&self) {
+        self.count(KEYS);
+    }
+
+    fn count(&self, what: usize) {
         let id = self.thread.lock().unwrap_or_else(|e| e.into_inner()).0;
         let (tx, rx) = mpsc::channel::<()>();
         let tx = Box::into_raw(Box::new(tx));
-        if unsafe { PostThreadMessageW(id, FOREGROUND, WPARAM(on as usize), LPARAM(tx as isize)) }.is_err() {
+        if unsafe { PostThreadMessageW(id, FOREGROUND, WPARAM(what), LPARAM(tx as isize)) }.is_err() {
             drop(unsafe { Box::from_raw(tx) });
             return;
         }
@@ -238,10 +261,25 @@ mod tests {
         let mut p = Person::default();
         p.foreground(true);
         assert_eq!(p.mouse((100, 100), true, false, 10), None);
-        assert_eq!(p.mouse((120, 110), true, false, 20), None);
-        assert_eq!(p.mouse((121, 111), true, false, 900), None, "measured again after a rest");
+        assert_eq!(p.mouse((200, 110), true, false, 20), None);
+        assert_eq!(p.mouse((290, 111), true, false, 900), None, "measured again after a rest");
         assert_eq!(p.mouse((900, 900), true, true, 910), None, "DeepDive moved it");
         assert_eq!(p.mouse((901, 900), true, false, 920), None);
-        assert_eq!(p.mouse((920, 920), true, false, 930), Some(Takeover::Mouse));
+        assert_eq!(p.mouse((980, 1000), true, false, 930), Some(Takeover::Mouse));
+    }
+
+    #[test]
+    fn the_mouse_is_free_while_nothing_is_being_done() {
+        let mut p = Person::default();
+        p.foreground(true);
+        p.only_keys();
+        assert_eq!(p.mouse((0, 0), true, false, 10), None);
+        assert_eq!(p.mouse((900, 900), true, false, 20), None);
+        assert_eq!(p.mouse((900, 900), false, false, 30), None, "a click elsewhere");
+        assert_eq!(p.key(false, false, false, 40), Some(Takeover::Keyboard), "keys still count");
+        assert_eq!(p.key(true, false, false, 50), None);
+        assert_eq!(p.key(true, false, false, 60), Some(Takeover::EscTwice));
+        p.foreground(true);
+        assert_eq!(p.mouse((0, 0), false, false, 70), Some(Takeover::Mouse));
     }
 }

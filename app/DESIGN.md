@@ -27,7 +27,8 @@
 7. **Private:** logs hold no typed text, window titles, field contents, key names or keys. The step log (`runs`) holds steps only.
    The detailed one (`types::trace`, `logs`) also holds requests, answers and file names, with everything after "type", "enter" or
    "password" replaced by its length, and nothing overheard while waiting for the name. Both stay on this computer.
-8. The person always wins: Esc twice, the mouse or a real key stops foreground work, and held input is released. Only a job whose
+8. The person always wins: Esc twice, the mouse or a real key stops foreground work, and held input is released. The mouse counts
+   only while something is being done, not while a page loads or a model thinks; keys and Esc twice count all the time. Only a job whose
    last step has opened something and waits to see it goes on when the mouse moves (`Handle::hands`): it sends no more input.
 9. Names, artwork, colours and layout are DeepDive's own.
 10. **Approval:** an answer must carry the id of the question it answers, and only the island or the command line may answer.
@@ -40,6 +41,9 @@
     prompts and questions. A step the planner derived from screen text, and any press on a web page that is not plain
     navigation the person named exactly, asks. Risk words are checked in name, help text and typing targets, including
     fields merely named like a password. Screen text goes to a cloud model only with `allow_cloud`.
+    Three planned steps need no question, and only for the person's own requests (`route::follows`): a search made of the person's
+    words, the front page of a well-known site, and a plain press on a web link that is about what the person named. A picture of
+    a window follows the same rules as its text, is never taken while a password field is shown, and is never written down.
 14. **Undo never harms:** strictly newest first within a job; stop at the first thing that cannot be undone and say so.
     Text is restored only if the field still holds `after`; app undo keys only if nothing changed since and the person has not
     typed or clicked there; closing checks process and app and never answers a save prompt. Undo passes the same safety rules.
@@ -57,6 +61,22 @@
 19. **Nothing on show is taken away under a click:** lists stay until their new contents are there, and a click means what was
     under the pointer when the button went down.
 
+20. **The model decides what a whole request means** (`brain/route.rs`, `brain/deep.rs`): when a request has a second wish, points to
+    something only known later, or wants an answer from the web, the planning model gets all of it. It sees the names of the skills
+    and loads one itself; a skill advises and narrows, and never allows more. Every result goes back to it, failures too. Plain
+    code corrects unusable answers (three tries), stops repeats, and sends "done" back once when a wish was left out or the answer
+    is none. What the person hears is the model's own short account.
+
+21. **The pointer is there first:** when DeepDive uses a control for the person, its pointer sets off, arrives (at most 380 ms,
+    `Limits.reach`), and only then is the control used. Afterwards the mark goes, so that it never stands on a page that has gone.
+    A window that cannot be read while it changes is read again before anything is said about it.
+22. **Asked is asked:** a folder the person named and wanted opened is opened without a question. Any other file or folder a
+    model wants to open is asked about. Looking into a folder and opening it are two different steps.
+23. **Everything moves from where it is:** every value on show is a critically damped spring, so a change that comes in the middle
+    of another one goes on from there. What leaves goes with the edge it stood at, what comes waits until there is room for it.
+    The settings blend from a picture of the window before the change, which is only kept meanwhile. No frame may do more than a
+    fifth of a change (`stage.rs`, `nothing_jumps_from_one_state_to_the_next`); `examples/film.rs` draws the frames.
+
 ## What each crate offers the others
 
 ```rust
@@ -65,7 +85,7 @@ pub struct WindowsScreen;                    // implements types::Screen; one pe
 impl WindowsScreen { pub fn new() -> Result<Self, ScreenError>; }
 pub enum Takeover { EscTwice, Mouse, Keyboard }
 /// Watches for the person's own input until dropped. Injected input is ignored. Never records which key.
-pub fn watch_person(on: Box<dyn Fn(Takeover) + Send>) -> PersonWatch;   // .foreground(bool): also mouse and keys, not only Esc
+pub fn watch_person(on: Box<dyn Fn(Takeover) + Send>) -> PersonWatch;   // .foreground(bool): also mouse and keys, not only Esc; .only_keys(): the mouse is free again
 
 // brain
 pub type MakeScreen = Arc<dyn Fn() -> Result<Box<dyn Screen>, ScreenError> + Send + Sync>;

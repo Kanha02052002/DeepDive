@@ -136,8 +136,12 @@ impl Screen for Desk {
             w.searches.push(s.clone());
             w.files.clone()
         });
-        files.into_iter().filter(|f| s.words.iter().all(|w| { let low = f.path.to_lowercase(); if s.near { deepdive_types::near(w, &low).is_some() } else { low.contains(w) } })).for_each(found);
+        files.into_iter().filter(|f| s.within.is_empty() || s.within.iter().any(|d| f.path.starts_with(d.as_str()))).filter(|f| s.takes(f.path.rsplit('\\').next().unwrap_or(""))).for_each(found);
         !stopped()
+    }
+    fn inside(&mut self, folder: &str) -> Vec<FoundFile> {
+        let folder = format!("{folder}\\");
+        self.with(|w| w.files.clone()).into_iter().filter(|f| f.path.strip_prefix(&folder).is_some_and(|r| !r.contains('\\'))).collect()
     }
     fn fact(&mut self, f: Fact) -> Result<String, ScreenError> {
         Ok(format!("{f:?} is fine."))
@@ -213,6 +217,7 @@ impl Screen for Desk {
                 Action::Launch { app } => format!("launch {app}"),
                 Action::Go { to } => format!("go {to}"),
                 Action::OpenFile { path } => format!("file {path}"),
+                Action::OpenFolder { path } => format!("folder {path}"),
                 Action::Reveal { path } => format!("reveal {path}"),
                 Action::System { what, times } => format!("{what:?} {times}"),
                 Action::Frame { how } => {
@@ -316,14 +321,23 @@ pub struct Brainy {
     pub local: bool,
     /// Too small to plan.
     pub small: bool,
+    /// Understands pictures. How many letters of one came with each question is kept in `pictures`.
+    pub sees: bool,
+    pub pictures: Mutex<Vec<usize>>,
     pub takes: Duration,
     pub says: Mutex<VecDeque<String>>,
     pub seen: Mutex<Vec<String>>,
+    /// The rules that came with each of them.
+    pub rules: Mutex<Vec<String>>,
 }
 
 impl Brainy {
     pub fn picks(word: &str, sure: f32, measured: bool) -> Self {
-        Self { pick: word.into(), sure, measured, local: true, small: false, takes: Duration::ZERO, says: Mutex::default(), seen: Mutex::default() }
+        Self { pick: word.into(), sure, measured, local: true, small: false, sees: false, pictures: Mutex::default(), takes: Duration::ZERO, says: Mutex::default(), seen: Mutex::default(), rules: Mutex::default() }
+    }
+    /// Rules and request together, one for each time it was asked.
+    pub fn both(&self) -> Vec<String> {
+        self.rules.lock().unwrap().iter().zip(self.seen.lock().unwrap().iter()).map(|(a, b)| format!("{a}\n{b}")).collect()
     }
     pub fn says(lines: &[&str]) -> Self {
         let b = Self::picks("", 0.0, true);
@@ -340,7 +354,7 @@ impl Model for Brainy {
         format!("pretend {:p}", self)
     }
     fn skills(&self) -> Skills {
-        Skills { plans: !self.small, local: self.local }
+        Skills { plans: !self.small, local: self.local, sees: self.sees }
     }
     fn choose(&self, request: &str, _: &str, options: &[String]) -> Result<Choice, ModelError> {
         self.seen.lock().unwrap().push(request.into());
@@ -349,6 +363,8 @@ impl Model for Brainy {
     }
     fn chat(&self, messages: &[Message], _: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
         self.seen.lock().unwrap().push(messages.last().unwrap().content.clone());
+        self.rules.lock().unwrap().push(messages[0].content.clone());
+        self.pictures.lock().unwrap().push(messages.iter().map(|m| m.picture.len()).sum());
         std::thread::sleep(self.takes);
         let text = self.says.lock().unwrap().pop_front().ok_or(ModelError::Failed("nothing left to say".into()))?;
         for word in text.split_inclusive(' ') {

@@ -135,6 +135,17 @@ pub fn lines(h: HWND) -> u32 {
     unsafe { SendMessageW(h, windows::Win32::UI::Controls::EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0.max(1) as u32 }
 }
 
+/// The text the way Windows broke it into lines.
+pub fn broken(h: HWND) -> Vec<String> {
+    use windows::Win32::UI::Controls::EM_LINEINDEX;
+    let all: Vec<u16> = text(h).encode_utf16().collect();
+    let from = |n: u32| match unsafe { SendMessageW(h, EM_LINEINDEX, WPARAM(n as usize), LPARAM(0)).0 } {
+        at if at >= 0 && n < lines(h) => (at as usize).min(all.len()),
+        _ => all.len(),
+    };
+    (0..lines(h)).map(|n| String::from_utf16_lossy(&all[if n == 0 { 0 } else { from(n) }..from(n + 1)]).trim_end().to_string()).collect()
+}
+
 /// Scrolls back to the first line, after a field has grown to hold everything.
 pub fn to_top(h: HWND) {
     use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_LINESCROLL};
@@ -274,9 +285,15 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     let Some(before) = ALL.with_borrow(|a| a.get(&(h.0 as isize)).map(|o| o.before)) else {
         return unsafe { DefWindowProcW(h, m, wp, l) };
     };
+    // An empty field draws its ground and its hint in one go, so that it never stands there blank in between.
+    if wp.0 == 0 && m == WM_PAINT && hint(h) {
+        return LRESULT(0);
+    }
+    if m == WM_ERASEBKGND && unsafe { GetWindowTextLengthW(h) } == 0 {
+        return LRESULT(1);
+    }
     let r = unsafe { CallWindowProcW(before, h, m, wp, l) };
     match m {
-        WM_PAINT => hint(h),
         // The hint comes and goes with the first character.
         WM_CHAR | WM_PASTE | WM_CLEAR | WM_CUT | WM_UNDO if unsafe { GetWindowTextLengthW(h) } < 2 => unsafe {
             let _ = InvalidateRect(h, None, true);
@@ -297,21 +314,32 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     r
 }
 
-fn hint(h: HWND) {
+fn hint(h: HWND) -> bool {
     if unsafe { GetWindowTextLengthW(h) } > 0 {
-        return;
+        return false;
     }
     ALL.with_borrow(|a| {
-        let (Some(o), Some(soft)) = (a.get(&(h.0 as isize)), LOOK.with_borrow(|l| l.as_ref().map(|l| l.soft))) else { return };
+        let (Some(o), Some(soft)) = (a.get(&(h.0 as isize)), LOOK.with_borrow(|l| l.as_ref().map(|l| l.soft))) else { return false };
         unsafe {
-            let dc = GetDC(h);
-            let old = SelectObject(dc, o.font);
-            SetTextColor(dc, soft);
-            SetBkMode(dc, TRANSPARENT);
-            let _ = TextOutW(dc, 1, 0, &o.hint);
-            SelectObject(dc, old);
-            ReleaseDC(h, dc);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mem = CreateCompatibleDC(dc);
+            let sheet = CreateCompatibleBitmap(dc, r.right.max(1), r.bottom.max(1));
+            let (was, font) = (SelectObject(mem, sheet), SelectObject(mem, o.font));
+            FillRect(mem, &r, HBRUSH(colours(WPARAM(mem.0 as usize)).0 as *mut _));
+            SetTextColor(mem, soft);
+            SetBkMode(mem, TRANSPARENT);
+            let _ = TextOutW(mem, 1, 0, &o.hint);
+            let _ = BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, font);
+            SelectObject(mem, was);
+            let _ = DeleteObject(sheet);
+            let _ = DeleteDC(mem);
+            let _ = EndPaint(h, &ps);
         }
+        true
     })
 }
 
@@ -340,13 +368,16 @@ mod tests {
     fn the_usual_shortcuts_work_in_every_field() {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
         // Only this thread's own idea of the keyboard changes; no key is sent to anything.
-        let hold = |control: bool, alt: bool| unsafe {
+        let held = std::cell::Cell::new([0u8; 256]);
+        let hold = |control: bool, alt: bool| {
             let mut keys = [0u8; 256];
             keys[VK_CONTROL.0 as usize] = if control { 0x80 } else { 0 };
             keys[VK_MENU.0 as usize] = if alt { 0x80 } else { 0 };
-            SetKeyboardState(&keys).unwrap();
+            held.set(keys);
         };
+        // Set again for each key, because typing on the real keyboard meanwhile puts the real state back.
         let press = |h: HWND, k: u16, char: usize| unsafe {
+            SetKeyboardState(&held.get()).unwrap();
             SendMessageW(h, WM_KEYDOWN, WPARAM(k as usize), LPARAM(1));
             SendMessageW(h, WM_CHAR, WPARAM(char), LPARAM(1));
         };
@@ -362,7 +393,10 @@ mod tests {
                 }
                 set(h, "red shoes");
                 unsafe { SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(0)) };
-                unsafe { SendMessageW(h, WM_KEYDOWN, WPARAM(VK_DELETE.0 as usize), LPARAM(1)) };
+                unsafe {
+                    SetKeyboardState(&held.get()).unwrap();
+                    SendMessageW(h, WM_KEYDOWN, WPARAM(VK_DELETE.0 as usize), LPARAM(1))
+                };
                 assert_eq!(text(h), " shoes");
                 unsafe { SendMessageW(h, WM_UNDO, WPARAM(0), LPARAM(0)) };
                 assert_eq!(text(h), "red shoes");

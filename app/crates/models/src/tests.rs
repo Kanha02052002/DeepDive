@@ -131,7 +131,7 @@ fn options() -> Vec<String> {
     vec!["button \"Bold\"".into(), "button \"Italic\"".into(), "Undo".into()]
 }
 fn talk() -> Vec<Message> {
-    let m = |role: &str, content: &str| Message { role: role.into(), content: content.into() };
+    let m = |role: &str, content: &str| Message { role: role.into(), content: content.into(), ..Message::default() };
     vec![m("system", "Be brief."), m("user", "PRIVATE WORDS")]
 }
 fn say(s: &Service) -> Result<(String, Vec<String>), ModelError> {
@@ -320,6 +320,25 @@ fn ollama() {
     assert_eq!(say(&s).unwrap(), ("caf\u{e9} ok".into(), vec!["caf\u{e9}".into(), " ok".into()]));
     assert_eq!(f.last().body["options"], json!({"num_predict": 50}));
     assert!(f.last().body.get("think").is_none() && f.last().body.get("format").is_none());
+}
+
+#[test]
+fn a_picture_goes_where_each_service_wants_it() {
+    let f = fake(|_, out| reply(out, 500, "", "{}"));
+    let ask = [Message { role: "system".into(), content: "Look.".into(), ..Message::default() }, Message { role: "user".into(), content: "What is this?".into(), picture: "/9j/AA==".into() }];
+    let sent = |s: Service| {
+        let _ = s.chat(&ask, 20, &mut |_| true);
+        f.last().body["messages"].clone()
+    };
+    let m = sent(f.service(Kind::Ollama, "qwen2.5vl:7b", ""));
+    assert_eq!((&m[1]["content"], &m[1]["images"], m[0].get("images")), (&json!("What is this?"), &json!(["/9j/AA=="]), None));
+    let m = sent(f.cloud(Kind::Anthropic, "claude-haiku-5-5", ""));
+    assert_eq!(m[0]["content"], json!([{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/AA=="}}, {"type": "text", "text": "What is this?"}]));
+    for kind in [Kind::OpenAi, Kind::OpenRouter] {
+        let m = sent(f.cloud(kind, "nvidia/nemotron-3.5-super-vl", ""));
+        assert_eq!(m[0]["content"], json!("Look."), "a message without one stays plain text");
+        assert_eq!(m[1]["content"], json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/AA=="}}]));
+    }
 }
 
 #[test]
@@ -600,7 +619,7 @@ fn openrouter() {
     // Its address already has a path of its own.
     let f = fake(|_, out| reply(out, 200, "", "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n"));
     let m = crate::open_any("x", &config(Kind::OpenRouter, &format!("{}/api", f.url), "a/b", "", true)).unwrap();
-    let _ = m.chat(&[Message { role: "user".into(), content: "hello".into() }], 50, &mut |_| true);
+    let _ = m.chat(&[Message { role: "user".into(), content: "hello".into(), ..Message::default() }], 50, &mut |_| true);
     let a = f.last();
     assert!(a.line.contains("/api/v1/chat/completions"), "{}", a.line);
     assert_eq!(a.body["model"], "a/b");
@@ -850,6 +869,22 @@ fn answers_of_a_model_that_only_picks() {
         false => reply(out, if a.line.contains("decisions") { 429 } else { 400 }, "", "{}"),
     });
     assert!(both(&tried(trial(&f.url, "p/decider:free")))[1].contains("limiting"));
+}
+
+#[test]
+fn quick_decisions_are_for_decision_models() {
+    let f = decider(json!({"type": "choice", "choice": "c001", "probabilities": {"c001": 0.8, "none": 0.2}}));
+    let c = trial(&f.url, "p/decider:free").weigh("Which one helps?", "find my resume", &["Finding files".into(), "The web".into()]).unwrap();
+    assert_eq!((c.index, c.confidence, f.count()), (Some(0), 0.8, 2), "one look at what it is, one decision");
+    assert_eq!(f.last().body, json!({
+        "model": "p/decider:free",
+        "state": "find my resume",
+        "questions": {"control": {"type": "choice", "instructions": "Which one helps?", "criteria": {"c001": "Finding files", "c002": "The web", "none": "None of these"}}},
+    }));
+    // One that writes is never sent such a question.
+    let f = fake(|_, out| reply(out, 200, "", &makes("text")));
+    assert!(trial(&f.url, "p/writer").weigh("Which one helps?", "find my resume", &["Finding files".into()]).is_err());
+    assert!(f.asked.lock().unwrap().iter().all(|a| a.line.starts_with("GET")));
 }
 
 // ---- what a provider has

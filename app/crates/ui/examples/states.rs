@@ -7,6 +7,8 @@
 //!     cargo run --release --example states -- rest      measures half a minute at rest; rest-still does so with movement off
 //!     cargo run --release --example states -- settings  opens the settings window for a few seconds (this takes the keyboard)
 //!
+//!     cargo run --release --example states -- blend     clicks through the settings by itself and measures how evenly they change
+//!
 //! It never takes the keyboard by itself and keeps its settings in a temporary folder.
 use deepdive_types::{config::Config, *};
 use deepdive_ui::{Found, Past, Poster, Services, Ui, FRAMES, FRAME_US};
@@ -74,6 +76,91 @@ fn island() -> HWND {
             return h;
         }
     }
+}
+
+/// The settings window as it is on the screen at this moment.
+fn picture(h: HWND) -> Vec<u8> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r).unwrap();
+        let from = GetDC(h);
+        let to = CreateCompatibleDC(from);
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: r.right, biHeight: -r.bottom, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let b = CreateDIBSection(to, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(to, b);
+        BitBlt(to, 0, 0, r.right, r.bottom, from, 0, 0, SRCCOPY).unwrap();
+        let _ = GdiFlush();
+        let px = std::slice::from_raw_parts(bits as *const u8, (r.right * r.bottom * 4) as usize).to_vec();
+        SelectObject(to, old);
+        let _ = DeleteObject(b);
+        let _ = DeleteDC(to);
+        ReleaseDC(h, from);
+        px
+    }
+}
+
+/// Clicks through this program's own settings window and compares every picture of it with the one before.
+fn blend() {
+    let mut h = HWND::default();
+    loop {
+        h = unsafe { FindWindowExW(None, h, w!("DeepDiveSettings"), None) }.expect("the settings");
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == std::process::id() {
+            break;
+        }
+    }
+    let k = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) } as f32 / 96.0;
+    let at = |x: f32, y: f32| LPARAM(((y * k) as isize) << 16 | (x * k) as isize);
+    let post = |m, w: usize, l| unsafe { PostMessageW(h, m, WPARAM(w), l).unwrap() };
+    let watch = |what: &str, act: &dyn Fn()| {
+        let first = picture(h);
+        let (mut last, mut steps, t) = (first.clone(), Vec::new(), Instant::now());
+        act();
+        while t.elapsed() < Duration::from_millis(450) {
+            wait(4);
+            let now = picture(h);
+            let step: u64 = now.iter().zip(&last).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+            if step > 0 {
+                if let Ok(dir) = std::env::var("BLEND_PICTURES") {
+                    if steps.iter().all(|s: &(u64, u128)| s.0 < step) {
+                        let name = what.replace(' ', "-");
+                        std::fs::write(format!("{dir}/{name}-before.raw"), &last).unwrap();
+                        std::fs::write(format!("{dir}/{name}-after.raw"), &now).unwrap();
+                    }
+                }
+                steps.push((step, t.elapsed().as_millis()));
+            }
+            last = now;
+        }
+        if let Ok(dir) = std::env::var("BLEND_PICTURES") {
+            std::fs::write(format!("{dir}/{}-end.raw", what.replace(' ', "-")), &last).unwrap();
+            println!("  {steps:?}");
+        }
+        let all: u64 = steps.iter().map(|s| s.0).sum();
+        let most = steps.iter().map(|s| s.0).max().unwrap_or(0);
+        println!("{what:26} {:2} pictures over {:3} ms, the biggest step {:3.0}% of the change", steps.len(), steps.last().map_or(0, |s| s.1), most as f64 * 100.0 / all.max(1) as f64);
+    };
+    for y in [100.0, 140.0, 180.0, 220.0, 260.0, 300.0, 100.0] {
+        watch(&format!("click at {y}"), &|| { post(WM_LBUTTONDOWN, 1, at(90.0, y)); post(WM_LBUTTONUP, 0, at(90.0, y)); });
+    }
+    post(WM_LBUTTONDOWN, 1, at(90.0, 170.0));
+    post(WM_LBUTTONUP, 0, at(90.0, 170.0));
+    wait(60);
+    post(WM_LBUTTONDOWN, 1, at(400.0, 152.0));
+    post(WM_LBUTTONUP, 0, at(400.0, 152.0));
+    wait(120);
+    let mut g = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut g).unwrap() };
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(g.hwndFocus, &mut name) } as usize;
+    println!("an early click reaches the field: {}", String::from_utf16_lossy(&name[..n]) == "Edit");
+    for _ in 0..3 {
+        watch("wheel down", &|| post(WM_MOUSEWHEEL, (-120i32 << 16) as u32 as usize, LPARAM(0)));
+    }
+    watch("wheel up", &|| post(WM_MOUSEWHEEL, (480i32 << 16) as u32 as usize, LPARAM(0)));
 }
 
 /// Tells the island that the screen was locked or switched off, as Windows does, and counts what it still draws.
@@ -188,6 +275,10 @@ fn main() {
     let mut config = Config::default();
     // Not a key anyone has, so nothing the person presses is taken away while this runs.
     config.shortcut = "ctrl+alt+f24".into();
+    if how == "blend" {
+        config.apps.block = vec!["outlook".into(), "a program with a long name".into()];
+        (config.look.place, config.look.hide) = ("right".into(), true);
+    }
     if how.starts_with("rest") {
         config.look.place = "right".into(); // beside a DeepDive that is in use
         config.look.motion = how == "rest";
@@ -202,7 +293,18 @@ fn main() {
     let (poster, stay, measure) = (ui.poster(), how == "stay", how == "measure");
     let how = how.clone();
     std::thread::spawn(move || {
-        if how == "settings" {
+        if how == "blend" {
+            let was = unsafe { GetForegroundWindow() };
+            wait(800);
+            poster.menu(5);
+            wait(1800);
+            let mut m = Meter::new(true);
+            blend();
+            m.lap("changing settings");
+            unsafe {
+                let _ = SetForegroundWindow(was);
+            }
+        } else if how == "settings" {
             let mut m = Meter::new(true);
             wait(1500);
             poster.menu(5);

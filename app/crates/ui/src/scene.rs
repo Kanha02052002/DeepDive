@@ -52,6 +52,8 @@ pub enum What {
     Hit(String),
     /// A button that is only an icon.
     Tap { icon: Icon, name: &'static str },
+    /// Sends what is in the box; true when there is something in it.
+    Send(bool),
     Icon(Icon, Role),
     /// A step that is under way, or one still to come.
     Dot(Role),
@@ -351,6 +353,7 @@ fn says(m: &Story, view: View) -> Says {
 enum End {
     Words(Btn),
     Icon(Key, Icon, &'static str, Act),
+    Send(bool),
 }
 
 /// The island: words beside the mark, and what can be done about them.
@@ -386,8 +389,8 @@ pub fn layout(m: &Story, env: &Env, text: &Text) -> Scene {
     if m.behind_count() > 0 && !matches!(view, View::Rest | View::Jobs) {
         bubble(m, s.cards[0].at, env, &mut b);
     }
-    let (from, y) = (b.items.len(), h + b.px(8.0));
-    let room = most - y;
+    let (mut from, mut y) = (b.items.len(), h + b.px(8.0));
+    let mut room = most - y;
     let panel = match view {
         View::Typing if m.menu => Some(menu(m, env, room, &mut b)),
         View::Working(id) if env.near => steps(m.job(id).unwrap(), m, env, room, &mut b),
@@ -395,12 +398,34 @@ pub fn layout(m: &Story, env: &Env, text: &Text) -> Scene {
         View::Jobs => Some(jobs(m, env, room, &mut b)),
         _ => None,
     };
+    if let (None, Some(j)) = (&panel, m.kept()) {
+        // It stays where it was until something is typed; then the lines to pick from belong next to the box.
+        let first = m.typed.trim().is_empty();
+        if !first {
+            y = chips(m, view, env, y, most, &mut b);
+            (from, room) = (b.items.len(), most - y);
+        }
+        let low = b.text.line(b.font(15.0, false));
+        if room >= 5.0 * low {
+            let (w, h) = reply(j, env, if first { (room * 0.72).floor() } else { room }, &mut b, &mut s);
+            b.shift(from, left(w), y);
+            s.cards.push(Card { key: ("panel", 0), at: R::new(left(w), y, w, h) });
+            y += h + b.px(8.0);
+        }
+        if first {
+            chips(m, view, env, y, most, &mut b);
+        }
+        s.items = b.items;
+        return s;
+    }
     match panel {
         Some((w, h)) => {
             b.shift(from, left(w), y);
             s.cards.push(Card { key: ("panel", 0), at: R::new(left(w), y, w, h) });
         }
-        None => chips(m, view, env, y, most, &mut b),
+        None => {
+            chips(m, view, env, y, most, &mut b);
+        }
     }
     s.items = b.items;
     s
@@ -439,7 +464,7 @@ impl Build<'_> {
                 let (w, h) = self.button_size(&q.label, q.look);
                 if big { (w + self.px(14.0), h + self.px(6.0)) } else { (w, h) }
             }
-            End::Icon(..) => (self.tap_size(32.0), self.tap_size(32.0)),
+            End::Icon(..) | End::Send(_) => (self.tap_size(32.0), self.tap_size(32.0)),
         }
     }
     fn end(&mut self, e: End, x: f32, y: f32, (w, h): (f32, f32)) {
@@ -449,6 +474,10 @@ impl Build<'_> {
                 self.items.last_mut().unwrap().at = R::new(x, y, w, h);
             }
             End::Icon(key, icon, name, act) => self.put(key, R::new(x, y, w, h), What::Tap { icon, name }, Some(act)),
+            End::Send(on) => {
+                self.put(("send", 0), R::new(x, y, w, h), What::Send(on), Some(Act::Submit));
+                self.items.last_mut().unwrap().off = !on;
+            }
         }
     }
 }
@@ -511,7 +540,7 @@ fn island(m: &Story, view: View, env: &Env) -> Pill {
         }
         View::Typing => {
             (p.wide, p.field) = ((480.0, 480.0), true);
-            p.ends = vec![End::Words(Btn::new(("menu", 0), mode_name(m.mode), Look::Mode(m.menu), Act::Menu)), mic()];
+            p.ends = vec![End::Words(Btn::new(("menu", 0), mode_name(m.mode), Look::Mode(m.menu), Act::Menu)), mic(), End::Send(!m.typed.trim().is_empty())];
         }
         View::Thinking => {
             (p.wide, p.paras) = ((300.0, 460.0), vec![title("Working out what to do".into())]);
@@ -738,8 +767,8 @@ fn bubble(m: &Story, pill: R, env: &Env, b: &mut Build) {
 
 // ---- what hangs below it
 
-/// Lines to pick from, or a word of advice, from `y` down to `bottom`.
-fn chips(m: &Story, view: View, env: &Env, y: f32, bottom: f32, b: &mut Build) {
+/// Lines to pick from, or a word of advice, from `y` down to `bottom`. Returns where they end.
+fn chips(m: &Story, view: View, env: &Env, y: f32, bottom: f32, b: &mut Build) -> f32 {
     let listen = |s: &str| vec![s.to_string()];
     let (mut advice, mut rows) = (Vec::new(), Vec::new());
     match view {
@@ -785,6 +814,7 @@ fn chips(m: &Story, view: View, env: &Env, y: f32, bottom: f32, b: &mut Build) {
         let name = r.name.clone();
         fits = chip(("row", i as u32), if numbered { (i + 1).to_string() } else { String::new() }, &name, Some(r));
     }
+    y
 }
 
 /// The modes and everything else, under the text box.
@@ -993,6 +1023,7 @@ mod tests {
         let count = |k: &str| s.items.iter().filter(|i| i.key.0 == k).count();
         if name.starts_with("typing") {
             assert_eq!(count("menu"), 1, "{label}: no way to the modes");
+            assert_eq!(count("send"), 1, "{label}: no button that sends");
         }
         assert_eq!(count("mode"), if name == "typing with the menu" { 3 } else { 0 }, "{label}: the modes are in the menu, all of them");
         assert_eq!(s.items.iter().filter(|i| i.what == What::Mark).count(), 1, "{label}: one mark, always");
@@ -1042,10 +1073,10 @@ mod tests {
         let text = Text::new();
         for (scale, zoom) in [(1.0, 1.0), (1.5, 1.0), (2.0, 1.3)] {
             let env = Env { room: (1920.0 * scale, 1032.0 * scale), scale, text: zoom, place: 0.5, scroll: 0.0, now: 9999, near: false, hide: false };
-            for (name, m) in crate::demo::states().iter().filter(|s| ["done", "result", "result preview", "problem", "working long", "listening to a lot"].contains(&s.0)) {
+            for (name, m) in crate::demo::states().iter().filter(|s| ["done", "result", "result preview", "problem", "working long", "listening to a lot", "typing", "typing a name"].contains(&s.0)) {
                 let s = layout(m, &env, &text);
                 let (card, mid) = (s.cards[0].at, |r: &R| r.y + r.h / 2.0);
-                let row: Vec<_> = s.items.iter().filter(|i| card.overlaps(&i.at) && matches!(i.what, What::Mark | What::Button { .. } | What::Tap { .. })).collect();
+                let row: Vec<_> = s.items.iter().filter(|i| card.overlaps(&i.at) && matches!(i.what, What::Mark | What::Button { .. } | What::Tap { .. } | What::Send(_))).collect();
                 assert!(row.len() > 1, "{name}: {} beside the words", row.len());
                 for i in row {
                     assert!((mid(&i.at) - mid(&card)).abs() <= 1.0, "{name} at {scale}: {:?} is at {} and the middle at {}", i.key, mid(&i.at), mid(&card));
@@ -1083,6 +1114,22 @@ mod tests {
 
     fn env() -> Env {
         Env { room: (1920.0, 1032.0), scale: 1.0, text: 1.0, place: 0.5, scroll: 0.0, now: 9999, near: false, hide: false }
+    }
+
+    #[test]
+    fn an_answer_does_not_move_when_the_box_opens() {
+        let text = Text::new();
+        let place = |m: &Story| layout(m, &env(), &text).items.into_iter().find(|i| i.key.0 == "reply").map(|i| i.at.y);
+        let find = |n: &str| crate::demo::states().into_iter().find(|s| s.0 == n).unwrap().1;
+        let mut m = find("typing after a reply");
+        let open = place(&m).expect("it is still there");
+        m.act(Act::Close, 0);
+        assert!((place(&m).unwrap() - open).abs() < 12.0, "{open} {:?}", place(&m));
+        for n in ["typing more after a reply", "typing after a long reply"] {
+            let s = layout(&find(n), &env(), &text);
+            let row = s.items.iter().find(|i| i.key.0 == "row").expect("lines to pick from").at;
+            assert!(s.items.iter().find(|i| i.key.0 == "reply").unwrap().at.y > row.bottom(), "{n}: the lines come next to the box");
+        }
     }
 
     #[test]

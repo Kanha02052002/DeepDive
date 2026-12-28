@@ -145,7 +145,7 @@ fn tried(model: Arc<dyn Model>, limit: Duration) -> Checked {
     let slow = move || format!("it did not answer within {} seconds", limit.as_secs().max(1));
     let writer = model.clone();
     let writes = begin(Box::new(move || {
-        let ask = Message { role: "user".into(), content: "Answer with one word: what colour is a clear sky by day?".into() };
+        let ask = Message { role: "user".into(), content: "Answer with one word: what colour is a clear sky by day?".into(), ..Message::default() };
         match writer.chat(&[ask], 300, &mut |_| Instant::now() < until) {
             Ok(text) if text.trim().is_empty() => Err("it answered with nothing".into()),
             Ok(_) => Ok(()),

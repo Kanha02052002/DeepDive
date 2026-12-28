@@ -3,6 +3,7 @@
 
 use crate::access;
 use crate::companion::Companion;
+use crate::spring::Spring;
 use crate::pick::Hit;
 use crate::edit;
 use crate::mark::Kind;
@@ -41,6 +42,9 @@ pub static FRAME_US: AtomicU64 = AtomicU64::new(0);
 pub const WM_WAKE: u32 = WM_APP + 1;
 pub const WM_TRAY: u32 = WM_APP + 2;
 const WM_BAR: u32 = WM_APP + 3;
+pub const WM_TYPE: u32 = WM_APP + 4;
+/// While a test types into the box, the keyboard stays with the person and the shortcut with the installed DeepDive.
+pub static HANDS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const TRAY_KEY: u32 = NIN_SELECT | NINF_KEY;
 const T_HOLD: usize = 1;
 const T_ARM: usize = 2;
@@ -48,6 +52,11 @@ const T_HIDE: usize = 3;
 const T_MODAL: usize = 5;
 const T_NEAR: usize = 6;
 const T_REST: usize = 7;
+/// The mark on a control that was used goes away, and the pointer that waits stays beside the person's own.
+const T_USED: usize = 8;
+const T_BESIDE: usize = 9;
+/// How long a used control stays marked. Pages take longer than this to change.
+const USED_MS: u32 = 260;
 /// Between two frames of the mark at rest, in thousandths of a second.
 const REST_MS: u32 = 100;
 /// A shorter press is a tap.
@@ -60,6 +69,8 @@ static HITS: Mutex<Option<(String, Vec<Hit>)>> = Mutex::new(None);
 
 #[derive(Debug)]
 pub enum In {
+    /// A test types: the words so far, or Enter.
+    TypeFor(bool),
     Wake,
     Hotkey,
     Timer(usize),
@@ -99,6 +110,20 @@ pub fn push(i: In) {
 }
 
 /// Something that must happen while the app is not borrowed, because Windows calls back into it.
+/// Never quite nothing: a window that cannot be seen at all takes no keys on some computers.
+fn box_alpha(at: f32) -> u8 {
+    1 + (at.clamp(0.0, 1.0) * 254.0).round() as u8
+}
+
+/// What has become of the control that is pointed at.
+#[derive(Clone, Copy, PartialEq)]
+enum Used {
+    No,
+    Now,
+    Was,
+    Gone,
+}
+
 enum Later {
     Menu,
     Quit,
@@ -157,6 +182,11 @@ pub struct App {
     near: bool,
     companion: Companion,
     companion_win: Surface,
+    used: Used,
+    /// Where the person's pointer was when the waiting one was put beside it.
+    beside: (i32, i32),
+    /// How far the real text box has faded in over its place in the picture.
+    boxed: Spring,
     ring: Vec<Surface>,
     ring_drawn: (Option<R>, f32),
     host: HWND,
@@ -218,6 +248,7 @@ extern "system" fn island_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
         }
         WM_WAKE | WM_NULL => In::Wake,
         WM_HOTKEY => In::Hotkey,
+        WM_TYPE => In::TypeFor(wp.0 != 0),
         WM_COMMAND => In::Menu(wp.0 as u32),
         WM_TIMER => In::Timer(wp.0),
         WM_TRAY => In::Tray(l.0 as u32 & 0xFFFF),
@@ -318,7 +349,7 @@ pub fn run(config: Config, send: Arc<dyn Fn(Command) + Send + Sync>, services: A
     pump();
     let mut m = MSG::default();
     'all: loop {
-        if APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.moving)) {
+        if APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.moving || a.settings.as_ref().is_some_and(|s| s.busy()))) {
             unsafe {
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
@@ -328,7 +359,13 @@ pub fn run(config: Config, send: Arc<dyn Fn(Command) + Send + Sync>, services: A
                     DispatchMessageW(&m);
                 }
             }
-            APP.with_borrow_mut(|a| a.as_mut().unwrap().frame());
+            APP.with_borrow_mut(|a| {
+                let a = a.as_mut().unwrap();
+                if a.moving {
+                    a.frame();
+                }
+                a.with_settings(|s, a| if s.busy() { s.tick(a) });
+            });
             // Waits for the screen's next refresh. Comes back at once when the screen is off or remote.
             let t = Instant::now();
             let ok = unsafe { DwmFlush() }.is_ok();
@@ -389,7 +426,7 @@ impl App {
         story.send = config.voice.send;
         let tray = Tray::new(island.hwnd, monitor.scale);
         let key = parse_shortcut(&config.shortcut).unwrap_or_default();
-        story.shortcut_taken = !register(island.hwnd, key);
+        story.shortcut_taken = !HANDS_OFF.load(Relaxed) && !register(island.hwnd, key);
         let hook = unsafe {
             let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: island.hwnd, uCallbackMessage: WM_BAR, ..Default::default() };
             SHAppBarMessage(ABM_NEW, &mut bar); // only to be told about full-screen programs; no space is reserved
@@ -402,7 +439,7 @@ impl App {
         };
         let mut app = Self {
             story, stage: Stage::new(), text: Text::new(), prefs, island, shade, shade_drawn: Vec::new(), monitor, anchor: (0.0, 0.0), scroll: 0.0, inside: false, near: false, companion: Companion::new(),
-            companion_win, ring: Vec::new(), ring_drawn: (None, 0.0), host, edit, edit_font: Font::default(), edit_at: None, tray, config,
+            companion_win, used: Used::No, beside: (0, 0), boxed: Spring::new(0.0), ring: Vec::new(), ring_drawn: (None, 0.0), host, edit, edit_font: Font::default(), edit_at: None, tray, config,
             send, services, shared, before: HWND::default(), held: None, down: None, talking: false, key, settings: None, moving: false, last: None,
             start: Instant::now(), full_screen: false, dark: false, locked: false, power, turning: false, round: Vec::new(), hook, announced: None,
         };
@@ -515,6 +552,12 @@ impl App {
                 }
             }
             In::Timer(T_REST) => self.turn(),
+            In::Timer(T_USED) => {
+                self.stop_timer(T_USED);
+                self.used = Used::Gone;
+                self.refresh();
+            }
+            In::Timer(T_BESIDE) => self.stay_beside(),
             In::Timer(_) => {}
             In::Screen(on) => {
                 self.dark = !on;
@@ -530,6 +573,17 @@ impl App {
                 WM_CONTEXTMENU => return Some(Later::Menu),
                 _ => {}
             },
+            In::TypeFor(enter) => {
+                if enter {
+                    return self.act(Act::Submit);
+                }
+                if !self.story.typing {
+                    self.act(Act::Open);
+                }
+                let text = self.shared.typed.lock().unwrap().clone();
+                edit::set(self.edit, &text);
+                push(In::Typed);
+            }
             In::Right => return Some(Later::Menu),
             In::Menu(id) => {
                 let a = match id {
@@ -677,6 +731,7 @@ impl App {
             return self.with_settings(|s, a| s.heard(text, *ok, a));
         }
         let acted = matches!(e, Event::State { state: State::Acting });
+        let moved_on = matches!(e, Event::State { state: State::Waiting | State::Thinking }) && self.used == Used::Now;
         let window = if let Event::Following { window: Some(w) } = &e { Some(w.id) } else { None };
         let fx = self.story.apply(e, now);
         if let Some(w) = window {
@@ -684,6 +739,12 @@ impl App {
         }
         if acted {
             self.companion.act();
+            self.used = Used::Now;
+        }
+        // It marks what is used, not what comes in its place.
+        if moved_on {
+            self.used = Used::Was;
+            self.timer(T_USED, USED_MS);
         }
         self.effects(fx);
         self.refresh();
@@ -724,8 +785,10 @@ impl App {
         self.refresh();
         if opened {
             self.take_keyboard(self.host);
-            unsafe {
-                let _ = SetFocus(self.edit);
+            if !HANDS_OFF.load(Relaxed) {
+                unsafe {
+                    let _ = SetFocus(self.edit);
+                }
             }
             push(In::Typed); // what was left in the box last time is still there
         } else if self.story.view() != was && self.story.view() != View::Typing {
@@ -805,6 +868,8 @@ impl App {
                     }
                     let to = R::new(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32);
                     let Some(m) = monitor_at(to.x + to.w / 2.0, to.y + to.h / 2.0) else { continue };
+                    self.used = Used::No;
+                    self.stop_timer(T_USED);
                     self.companion.scale = m.scale;
                     let label = if label.trim().is_empty() { String::new() } else { quoted(&label) };
                     self.companion.say(&label, &self.text, self.prefs.zoom);
@@ -935,6 +1000,9 @@ impl App {
     // ---- the keyboard: only when the person asks for it, and given back afterwards
 
     fn take_keyboard(&mut self, h: HWND) {
+        if HANDS_OFF.load(Relaxed) {
+            return;
+        }
         unsafe {
             let front = GetForegroundWindow();
             if !front.is_invalid() && !ours(front) {
@@ -1038,11 +1106,32 @@ impl App {
     }
 
     fn guide_companion(&mut self, view: View) {
+        self.place_companion(view);
+        // Beside the person's pointer means beside it, also when that moves.
+        if self.companion.ring.is_none() && self.companion.alpha.to > 0.0 {
+            self.timer(T_BESIDE, 60);
+        } else {
+            self.stop_timer(T_BESIDE);
+        }
+    }
+
+    fn stay_beside(&mut self) {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() || (p.x, p.y) == self.beside || self.companion.ring.is_some() || self.companion.gone() {
+            return;
+        }
+        let Some(m) = monitor_at(p.x as f32, p.y as f32) else { return };
+        self.beside = (p.x, p.y);
+        self.companion.wait_at(p.x as f32, p.y as f32, m.whole, self.home());
+        self.wake_frames();
+    }
+
+    fn place_companion(&mut self, view: View) {
         if !self.config.look.companion {
             self.companion.leave();
             return;
         }
-        let ring = self.companion.ring.is_some() && !self.companion.gone();
+        let ring = self.companion.ring.is_some() && !self.companion.gone() && self.used != Used::Gone;
         let guiding = matches!(view, View::Done(id) if self.story.job(id).is_some_and(|j| j.mode == Some(Mode::Guide)));
         let words = match view {
             View::Listening if self.story.ear == Ear::On => "Listening",
@@ -1066,6 +1155,7 @@ impl App {
             self.companion.scale = m.scale;
             self.companion.say(words, &self.text, self.prefs.zoom);
             if self.companion.gone() || self.companion.ring.is_some() {
+                self.beside = (p.x, p.y);
                 self.companion.wait_at(p.x as f32, p.y as f32, m.whole, self.home());
             }
         }
@@ -1091,12 +1181,19 @@ impl App {
         let pad = if boxed { (FIELD_PAD * k).round() } else { 0.0 };
         let at = R::new(self.anchor.0 + f.x + pad, self.anchor.1 + f.y + ((f.h - line) / 2.0).round(), f.w - 2.0 * pad, line);
         let fresh = self.edit_at != Some(at);
+        // A new width alone, as when the mode has a longer name, is no reason to go away and come back.
+        let stays = self.edit_at.is_some_and(|was| (was.x, was.y, was.h) == (at.x, at.y, at.h));
+        if settled {
+            self.boxed.jump(1.0);
+        } else if fresh && !stays {
+            self.boxed.jump(0.0);
+        }
         if !fresh && !settled {
             return;
         }
         unsafe {
             if fresh {
-                let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), if settled { 255 } else { 1 }, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), box_alpha(self.boxed.at), LWA_ALPHA);
                 let _ = SetWindowPos(self.host, HWND_TOPMOST, at.x as i32, at.y as i32, at.w as i32, at.h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 let _ = MoveWindow(self.edit, 0, 0, at.w as i32, at.h as i32, true);
                 self.edit_at = Some(at);
@@ -1108,7 +1205,7 @@ impl App {
 
     fn frame(&mut self) {
         let t = Instant::now();
-        let dt = self.last.map_or(1.0 / 120.0, |l| (t - l).as_secs_f32()).clamp(0.001, 0.05);
+        let dt = self.last.map_or(1.0 / 120.0, |l| (t - l).as_secs_f32()).clamp(0.001, 0.034);
         self.last = Some(t);
         let motion = self.motion();
         let mut more = self.stage.tick(dt);
@@ -1123,6 +1220,15 @@ impl App {
                 (c.ox, c.oy) = (-b.x, -b.y);
                 stage.draw(c, &theme, text);
             });
+        }
+        // The text box can be used as soon as the island has arrived, whatever else still moves.
+        if self.edit_at.is_some() && self.boxed.at < 1.0 && motion && self.stage.arrived() {
+            self.boxed.to = 1.0;
+            self.boxed.step(dt, 34.0);
+            unsafe {
+                let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), box_alpha(self.boxed.at), LWA_ALPHA);
+            }
+            more |= !self.boxed.still();
         }
         self.shade_frame(!more);
         more |= self.companion_frame(dt, motion);

@@ -8,6 +8,7 @@ mod apps;
 mod facts;
 mod files;
 mod input;
+mod picture;
 mod snap;
 mod wait;
 mod watch;
@@ -40,6 +41,9 @@ type Res<T> = Result<T, ScreenError>;
 /// How long an app may take to come back from an action before the result counts as unknown.
 const DEADLINE: u64 = 2500;
 
+/// How long a new window may still take after an older one of the same program has come to the front.
+const FORWARD: Duration = Duration::from_millis(400);
+
 /// One per worker thread; the thread must not already be a single-threaded COM apartment.
 pub struct WindowsScreen {
     uia: Uia,
@@ -49,6 +53,8 @@ pub struct WindowsScreen {
     before: Before,
     apps: Vec<apps::App>,
     started: Option<(String, apps::Started)>,
+    /// What was in front before the last launch.
+    was_front: WindowId,
 }
 
 /// A window that DeepDive opened. Window ids are used again by Windows, so the process has to match too.
@@ -110,7 +116,7 @@ impl WindowsScreen {
             let one = START.lock().unwrap_or_else(|e| e.into_inner());
             let uia = Uia::new().map_err(fail)?;
             drop(one);
-            Ok(Self { waiter: Waiter::new(&uia), uia, kept: Vec::new(), before: Before::default(), apps: Vec::new(), started: None })
+            Ok(Self { waiter: Waiter::new(&uia), uia, kept: Vec::new(), before: Before::default(), apps: Vec::new(), started: None, was_front: 0 })
         }
     }
 
@@ -469,6 +475,10 @@ impl Screen for WindowsScreen {
         files::find(s, Duration::from_millis(limit_ms as u64), stopped, found)
     }
 
+    fn inside(&mut self, folder: &str) -> Vec<FoundFile> {
+        files::inside(folder)
+    }
+
     fn fact(&mut self, f: Fact) -> Result<String, ScreenError> {
         facts::fact(f)
     }
@@ -476,6 +486,11 @@ impl Screen for WindowsScreen {
     fn apps(&mut self) -> Vec<String> {
         self.apps = apps::list();
         self.apps.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn picture(&mut self, window: WindowId) -> Result<String, ScreenError> {
+        not_ours(window)?;
+        picture::take(&self.uia, win::hwnd(window))
     }
 
     fn snapshot(&mut self, window: WindowId) -> Result<Snapshot, ScreenError> {
@@ -513,18 +528,25 @@ impl Screen for WindowsScreen {
     fn act(&mut self, window: WindowId, action: &Action, way: Way) -> Result<Done, ScreenError> {
         let start = Instant::now();
         match action {
-            Action::Launch { .. } | Action::Go { .. } | Action::Reveal { .. } | Action::OpenFile { .. } | Action::System { .. } => {}
+            Action::Launch { .. } | Action::Go { .. } | Action::Reveal { .. } | Action::OpenFile { .. } | Action::OpenFolder { .. } | Action::System { .. } => {}
             Action::Activate { window } => not_ours(*window)?,
             _ => not_ours(window)?,
         }
         let (way, undo) = match action {
-            Action::Launch { app } => self.launch(app, way)?,
+            Action::Launch { app } => {
+                self.was_front = win::id(unsafe { GetForegroundWindow() });
+                self.launch(app, way)?
+            }
             Action::Go { to } => {
                 apps::go(to, way)?;
                 (way, None)
             }
             Action::OpenFile { path } => {
                 apps::open_file(path, way)?;
+                (way, None)
+            }
+            Action::OpenFolder { path } => {
+                apps::open_folder(path, way)?;
                 (way, None)
             }
             Action::Reveal { path } => {
@@ -567,7 +589,7 @@ impl Screen for WindowsScreen {
                     Action::Type { element, text, append } => self.type_text(window, element.as_ref(), text, *append, way),
                     Action::Keys { keys } => self.keys(window, keys, way),
                     Action::Scroll { element, notches } => self.scroll(window, element.as_ref(), *notches, way),
-                    Action::Activate { .. } | Action::Launch { .. } | Action::Go { .. } | Action::Reveal { .. } | Action::OpenFile { .. } | Action::System { .. } | Action::Frame { .. } => unreachable!(),
+                    Action::Activate { .. } | Action::Launch { .. } | Action::Go { .. } | Action::Reveal { .. } | Action::OpenFile { .. } | Action::OpenFolder { .. } | Action::System { .. } | Action::Frame { .. } => unreachable!(),
                 };
                 if !matches!(r, Ok(_) | Err(ScreenError::Unknown(_))) {
                     self.waiter.end();
@@ -656,7 +678,19 @@ impl Screen for WindowsScreen {
         let want = app.trim().to_lowercase();
         let started = self.started.take_if(|s| want.is_empty() || s.0.to_lowercase().contains(&want));
         let pid = started.as_ref().map_or(0, |s| if s.1 .0.is_invalid() { 0 } else { unsafe { GetProcessId(s.1 .0) } });
-        let found = wait::on_windows(limit_ms, stopped, || {
+        // A program that was running already may only come forward. A new window can still follow, so it gets a moment.
+        let was_front = std::mem::take(&mut self.was_front);
+        let since = std::cell::Cell::new(None::<Instant>);
+        let forward = || {
+            if since.get().is_none() && !want.is_empty() {
+                let now = win::id(unsafe { GetForegroundWindow() });
+                if now != was_front && before.contains(&now) && win::list().iter().any(|w| w.id == now && is_app(w, &want)) {
+                    since.set(Some(Instant::now()));
+                }
+            }
+            since.get().is_some_and(|t| t.elapsed() >= FORWARD)
+        };
+        let found = wait::on_windows(limit_ms, &|| stopped() || forward(), || {
             win::list().into_iter().find(|w| !before.contains(&w.id) && !win::unfilled(win::hwnd(w.id)) && (pid != 0 && w.pid == pid || is_app(w, &want)))
         })?;
         remember(&OPENED, Opened { window: found.id, pid: win::pid(win::hwnd(found.id)) });

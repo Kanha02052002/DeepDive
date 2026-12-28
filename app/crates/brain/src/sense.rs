@@ -6,13 +6,17 @@ use crate::words::{key, lead, tail, words};
 
 const FILLERS: &[&str] = &[
     "um", "uh", "uhm", "er", "erm", "hmm", "hey", "hi", "hello", "ok", "okay", "alright", "all right", "so", "well", "oops", "oh", "ah", "yeah", "please", "just", "now",
-    "go ahead and", "go on and", "i want you to", "i need you to", "i would like you to", "i'd like you to", "can you", "could you", "would you", "will you", "don't forget to", "do not forget to",
+    "go ahead and", "go on and", "i want you to", "i need you to", "i would like you to", "i'd like you to", "can you", "could you", "would you", "will you", "can", "don't forget to", "do not forget to",
 ];
 const MIND: &[&str] = &["would you mind", "do you mind", "you mind"];
 const TAILS: &[&str] = &["for me", "please", "thanks a lot", "thanks", "thank you so much", "thank you", "will you", "would you", "if you can", "if you could", "instead", "right now"];
-const DONT: &[&str] = &["please don't", "please do not", "don't", "don\u{2019}t", "dont", "do not", "never"];
+const IFS: &[&str] = &["if yes", "if so", "if found", "if it exists", "if it does", "if there is one", "if there is", "if it is there", "if you find it", "if you find one", "if you find any", "if you found it", "if available", "if present"];
+const DONT: &[&str] = &["please don't", "please do not", "don't", "don\u{2019}t", "dont", "do not", "never", "there's no need to", "there is no need to", "theres no need to", "no need to", "you don't have to", "you don't need to", "you dont need to", "you dont have to", "you needn't", "you need not", "don't bother to",
+    "i don't want you to", "i dont want you to", "i do not want you to", "i don't want to", "i don't need you to", "i don't need to", "i'd rather not", "i would rather not", "i'd rather you didn't", "i'd rather you did not", "please avoid", "avoid", "hold off on", "refrain from", "it's better not to", "better not", "you shouldn't", "you should not",
+    "there's no point in", "no longer need to",
+];
 /// Words that take back what was just said.
-const CHANGE: &[&str] = &["no", "nope", "actually", "i mean", "i meant", "sorry", "or rather", "rather", "make that", "wait"];
+const CHANGE: &[&str] = &["no", "nope", "actually", "i mean", "i meant", "sorry", "or rather", "rather", "make that", "wait", "scratch that", "on second thought", "on second thoughts", "change that to", "change it to", "no no"];
 /// The ones that do so without a comma before them.
 const PLAINLY: &[&str] = &["i mean", "i meant", "or rather", "no wait", "wait no", "actually no"];
 
@@ -44,6 +48,11 @@ fn seeks(part: &str) -> bool {
     lead(polite(part), &["search", "google", "look up", "look for", "find", "play"]).is_some()
 }
 
+/// More words that begin a step, but only where nothing is being written or looked for: "copy this and paste it".
+fn starts_loose(s: &str) -> bool {
+    lead(s, &["copy", "paste", "cut", "redo", "run", "fire up", "bring up", "hide", "send it", "delete it", "make it", "make this", "skip the", "skip this", "pause the", "clear the", "empty the", "put", "activate", "set the", "fill in", "exit", "quit", "jump to", "underline it"]).is_some()
+}
+
 /// What follows "don't", when it is something to do or nothing at all.
 fn negated(s: &str) -> Option<&str> {
     let rest = lead(s, DONT)?.1.trim_start_matches([',', ' ']);
@@ -62,11 +71,15 @@ pub fn change(s: &str, free: bool) -> Option<&str> {
         return None;
     }
     let (mut rest, mut any) = (s, false);
+    // "Hmm, no": only thinking aloud, unless something is taken back after it.
+    while let Some((_, r)) = lead(rest, &["hmm", "um", "uh", "oh", "oops", "ah", "well"]) {
+        rest = r.trim_start_matches([',', '.', '!', ' ']);
+    }
     while let Some((word, more)) = lead(rest, CHANGE) {
         let comma = more.starts_with(',');
         let more = more.trim_start_matches([',', '.', '!', ' ']);
         // "Wait 3 seconds" is a step of its own, and "sorry" alone takes nothing back.
-        if word == "wait" && !comma && lead(more, CHANGE).is_none() || word == "sorry" && more.is_empty() {
+        if word == "wait" && !comma && lead(more, CHANGE).is_none() && (!any || crate::steps::seconds(more).is_some() || !starts_step(more) && more.is_empty()) || word == "sorry" && more.is_empty() {
             break;
         }
         (rest, any) = (more, true);
@@ -106,6 +119,21 @@ fn joint(s: &str, part: &str) -> Option<(usize, Link)> {
             }
         }
         let next = and.unwrap_or(gap);
+        // "Find the folder Claude, and if it is there then tell me what is in it": the next step only happens after the first anyway.
+        if let Some((_, rest)) = lead(next, IFS).filter(|_| !text) {
+            let rest = rest.trim_start_matches([',', ' ']);
+            let rest = lead(rest, &["then"]).map_or(rest, |(_, r)| r).trim_start_matches([',', ' ']);
+            if !rest.is_empty() && (starts_step(polite(rest)) || crate::steps::is_question(rest) || crate::know::within(rest)) {
+                return found(rest, Link::Next);
+            }
+        }
+        // A question about what was just looked for is a step of its own.
+        if let Some(rest) = and.or((comma || lead(gap, &["then"]).is_some()).then_some(gap)).filter(|_| crate::know::finds(part)) {
+            let rest = lead(rest, &["then"]).map_or(rest, |(_, r)| r);
+            if crate::know::within(rest) {
+                return found(rest, Link::Next);
+            }
+        }
         if let Some((_, rest)) = lead(next, &["after that", "afterwards", "followed by"]) {
             let rest = rest.trim_start_matches([',', ' ']);
             if !rest.is_empty() && (!text || starts_step(rest)) {
@@ -114,15 +142,28 @@ fn joint(s: &str, part: &str) -> Option<(usize, Link)> {
         }
         // "Now and then" may be the very words to write or to look for.
         if let Some((_, rest)) = lead(next, &["then"]).filter(|(_, r)| !r.is_empty()) {
-            if !text && !seeks(part) || starts_step(polite(rest.trim_start_matches([',', ' ']))) {
+            if !text && !seeks(part) || starts_step(polite(rest.trim_start_matches([',', ' ']))) || text && lead(rest, &["make it", "make this", "underline it", "save it", "send it", "copy it"]).is_some() {
                 return found(rest, Link::Next);
             }
         }
-        if let Some(rest) = and.filter(|r| starts_step(r)) {
+        // Two questions about the computer.
+        let fact = |s: &str| crate::steps::parse(s).kind == crate::steps::Kind::Know;
+        if let Some(rest) = and.filter(|r| !text && fact(part) && fact(r)) {
+            return found(rest, Link::And);
+        }
+        if let Some(rest) = and.filter(|r| starts_step(r) || !text && !seeks(part) && starts_loose(r)) {
+            return found(rest, Link::And);
+        }
+        // "Search for the club, and can you open its page as well": a second wish, never words to look for.
+        if let Some(rest) = and.filter(|_| !text).and_then(|r| lead(r, &["can you", "could you", "would you", "will you", "please", "also"])).map(|(_, r)| polite(r)).map(|r| lead(r, &["also", "please"]).map_or(r, |(_, r)| r)).filter(|r| starts_step(r)) {
             return found(rest, Link::And);
         }
     }
-    if comma && starts_step(gap) { found(gap, Link::Next) } else { None }
+    // "Do not delete it, just save it"
+    if let Some((_, rest)) = lead(gap, &["just", "only"]).filter(|(_, r)| comma && !writes(part) && !seeks(part) && (starts_step(r) || starts_loose(r))) {
+        return found(rest, Link::Next);
+    }
+    if comma && (starts_step(gap) || !writes(part) && !seeks(part) && starts_loose(gap)) { found(gap, Link::Next) } else { None }
 }
 
 /// Cuts a request where one step ends and the next begins. Text inside quotes is never cut.
@@ -144,6 +185,11 @@ fn cut(request: &str) -> Vec<(Link, &str)> {
     out.iter().map(|(l, p)| (*l, p.trim_matches(|c: char| c == ',' || c.is_whitespace()))).collect()
 }
 
+/// Is this one step, and not two with "and" between them?
+pub fn one_part(s: &str) -> bool {
+    cut(s).len() == 1
+}
+
 /// The words of `before` that say what to do, "turn on" for "turn on Dark theme".
 pub fn verb(before: &str) -> Option<&'static str> {
     const VERBS: &[&str] = &[
@@ -163,6 +209,14 @@ pub fn go_on(before: Option<&str>, part: &str) -> String {
             if part.eq_ignore_ascii_case(new) && before.split(' ').any(|w| w.eq_ignore_ascii_case(old)) {
                 return before.split(' ').map(|w| if w.eq_ignore_ascii_case(old) { new } else { w }).collect::<Vec<_>>().join(" ");
             }
+        }
+    }
+    // "Set the volume to 30, no, 50", "80, actually make that 35".
+    let part = lead(part, &["make that", "make it", "to", "change it to", "set it to", "go with"]).filter(|(_, r)| crate::steps::number(r.trim_end_matches('%')).is_some()).map_or(part, |(_, r)| r);
+    let end = before.trim_end_matches(['%', ' ']);
+    if let (Some((head, last)), Some(_)) = (end.rsplit_once(' '), crate::steps::number(part.trim_end_matches('%'))) {
+        if crate::steps::number(last).is_some() && lead(before, &["set", "volume", "turn", "change", "put", "scroll", "wait"]).is_some() {
+            return format!("{head} {part}");
         }
     }
     verb(before).map_or(part.into(), |v| format!("{v} {part}"))
@@ -220,8 +274,24 @@ pub fn settle(request: &str) -> Result<Vec<String>, &'static str> {
     if out.is_empty() && ruled { Err(NOT) } else { Ok(out) }
 }
 
+/// The person changed their mind in this sentence, and what is left of it is not clear: "volume to 60, wait, 40 is better".
+pub fn unsure(request: &str, known: &dyn Fn(&str) -> bool) -> bool {
+    const SURE: &[&str] = &["no wait", "wait no", "i mean", "i meant", "correction", "no make that", "scratch that", "on second thought", "on second thoughts"];
+    const MAYBE: &[&str] = &[", no", ", wait", ", actually", ", sorry", ", er", ", hmm", ". actually", ". no"];
+    if request.contains(['"', '\u{201C}']) {
+        return false;
+    }
+    let left = |s: &str| {
+        let (k, low) = (format!(" {} ", key(s)), s.to_lowercase());
+        let mark = MAYBE.iter().any(|m| low.find(m).is_some_and(|i| !low[i + m.len()..].starts_with(|c: char| c.is_alphanumeric())));
+        SURE.iter().any(|m| k.contains(&format!(" {m} "))) || !writes(s) && mark
+    };
+    let sure = |s: &String| !left(s) && (starts_step(polite(s)) || parse(s).kind != crate::steps::Kind::Press || known(s));
+    left(request) && settle(request).is_ok_and(|all| !all.iter().all(sure))
+}
+
 /// "Clicking Bold" to "click Bold".
-fn from_ing(s: &str) -> Option<String> {
+pub fn from_ing(s: &str) -> Option<String> {
     let (first, rest) = s.split_once(' ').unwrap_or((s, ""));
     let base = first.to_lowercase().strip_suffix("ing")?.to_string();
     let short = base.get(..base.len().saturating_sub(1)).unwrap_or("").to_string();
@@ -231,6 +301,11 @@ fn from_ing(s: &str) -> Option<String> {
 /// The request without what is only politeness: "hey, would you mind opening Paint for me?" is "open Paint".
 pub fn tidy(raw: &str) -> String {
     let (mut s, mut asked) = (raw.trim(), false);
+    // What people say to another assistant.
+    if let Some((_, rest)) = lead(s, &["okay google", "ok google", "hey google", "hey siri", "alexa", "hey cortana"]) {
+        let rest = rest.trim_start_matches([',', ' ']);
+        s = if starts_step(polite(rest)) || crate::steps::is_question(rest) { rest } else { s };
+    }
     loop {
         if let Some(plain) = lead(s, MIND).and_then(|(_, r)| from_ing(r)) {
             return tidy(plain.trim_end_matches(['?', ' ']));
@@ -254,7 +329,7 @@ pub fn tidy(raw: &str) -> String {
         let last = cut(rest).last().map_or("", |p| p.1);
         // What is to be written keeps every word, and so does what is to be looked for.
         // "Google red shoes please" and "search for shoes on Google for me" end politely all the same; "dance for me" is a song.
-        let sure = comma || said == "please" || crate::web::names_place(last);
+        let sure = comma || said == "please" || asked && said == "for me" || crate::web::names_place(last);
         if words(last).len() < 2 || writes(last) || seeks(last) && !sure || !starts_step(polite(last)) {
             break;
         }
@@ -278,7 +353,9 @@ pub fn stops(text: &str) -> Option<Stop> {
     }
     match s {
         "stop" | "stop stop" | "cancel" | "abort" | "halt" | "never mind" | "nevermind" | "forget" if s != "forget" || said.ends_with("forget it") => Some(Stop::All),
-        "don t" | "dont" | "do not" | "don t do" | "dont do" | "do not do" => Some(Stop::This),
+        _ if words(s).iter().all(|w| w == "stop") && !s.is_empty() => Some(Stop::All),
+        "leave it as it is" | "leave it as is" | "leave it alone" | "do nothing" | "i didn t ask for" | "i did not ask for" | "i didnt ask for" | "don t" | "dont" | "do not" | "don t do" | "dont do" | "do not do" => Some(Stop::This),
+        "leave" if said.contains("leave it") => Some(Stop::This),
         "" if held => Some(Stop::This),
         _ => None,
     }

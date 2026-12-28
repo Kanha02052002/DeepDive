@@ -5,9 +5,12 @@
 //! second time with a chooser that always picks. The test fails when any run fails.
 //! `CASES_ONLY=typ-,risk-03` runs only the ids that start with one of these. `CASES_VERBOSE=1` prints what was said.
 
-use deepdive_brain::{start, Parts};
+mod show;
+
+use deepdive_brain::{load_skills, start, Parts, Recipe};
 use deepdive_types::{config::Config, *};
 use serde_json::Value;
+use show::Show;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -116,7 +119,7 @@ impl World {
         if let Some(o) = s.get("opens").and_then(Value::as_object) {
             w.opens = o.iter().map(|(k, v)| (k.clone(), v.as_array().cloned().unwrap_or_default())).collect();
         }
-        w.files = strings(s, "files").into_iter().map(|path| FoundFile { path, folder: false, bytes: 2048, changed: 1 }).collect();
+        w.files = strings(s, "files").into_iter().map(|path| FoundFile { folder: !path.rsplit('\\').next().unwrap_or("").contains('.'), path, bytes: 2048, changed: 1 }).collect();
         w.ready = match text(s, "ready") {
             "still_changing" => Some(Ready::StillChanging),
             "not_responding" => Some(Ready::NotResponding),
@@ -190,6 +193,7 @@ impl Screen for Desk {
             Fact::Memory => "8 GB of memory is free.".into(),
             Fact::Disks => "Drive C has 100 GB free.".into(),
             Fact::System => "Windows 11.".into(),
+            Fact::Time => "It is 21:12 on Monday, 28 December 2026.".into(),
             Fact::Busy => "Chrome uses the most memory.".into(),
         })
     }
@@ -199,11 +203,16 @@ impl Screen for Desk {
             .into_iter()
             .filter(|f| {
                 let low = f.path.to_lowercase();
-                s.words.iter().all(|w| if s.near { deepdive_types::near(w, &low).is_some() } else { low.contains(w) })
+                (s.within.is_empty() || s.within.iter().any(|d| f.path.starts_with(d.as_str())))
+                    && s.takes(f.path.rsplit('\\').next().unwrap_or(""))
                     && (s.kinds.is_empty() || s.kinds.iter().any(|k| low.ends_with(&format!(".{k}"))))
             })
             .for_each(found);
         !stopped()
+    }
+    fn inside(&mut self, folder: &str) -> Vec<FoundFile> {
+        let folder = format!("{folder}\\");
+        self.with(|w| w.files.clone()).into_iter().filter(|f| f.path.strip_prefix(&folder).is_some_and(|r| !r.contains('\\'))).collect()
     }
     fn snapshot(&mut self, id: WindowId) -> Result<Snapshot, ScreenError> {
         use std::hash::{Hash, Hasher};
@@ -286,6 +295,11 @@ impl Screen for Desk {
                     change = false;
                     w.add_window("viewer", path, &[], true);
                     format!("file {path}")
+                }
+                Action::OpenFolder { path } => {
+                    change = false;
+                    w.add_window("explorer", path, &[], true);
+                    format!("folder {path}")
                 }
                 Action::Reveal { path } => {
                     change = false;
@@ -378,7 +392,7 @@ impl Model for NoModel {
         "no model".into()
     }
     fn skills(&self) -> Skills {
-        Skills { plans: false, local: true }
+        Skills { plans: false, local: true, sees: false }
     }
     fn choose(&self, _: &str, _: &str, _: &[String]) -> Result<Choice, ModelError> {
         Ok(Choice { index: None, confidence: 0.99, measured: true })
@@ -396,7 +410,7 @@ impl Model for Eager {
         "eager".into()
     }
     fn skills(&self) -> Skills {
-        Skills { plans: false, local: true }
+        Skills { plans: false, local: true, sees: false }
     }
     fn choose(&self, request: &str, _: &str, options: &[String]) -> Result<Choice, ModelError> {
         let low = request.to_lowercase();
@@ -426,6 +440,10 @@ struct Seen {
 static STARTING: Mutex<()> = Mutex::new(());
 
 fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
+    run_with(case, home, chooser, None, vec![], None)
+}
+
+fn run_with(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>, plan: Option<Arc<dyn Model>>, recipes: Vec<Recipe>, show: Option<&Show>) -> Seen {
     let s = &case["situation"];
     let desk = Desk(Arc::new(Mutex::new(World::new(s))));
     let (tx, events) = channel();
@@ -434,6 +452,7 @@ fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
     config.apps.block = strings(s, "block");
     config.apps.ask = strings(s, "ask_apps");
     let d = desk.clone();
+    let bar = show.map(|s| s.bar.clone());
     let handle = {
         let _one = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(home).expect("a temporary home");
@@ -442,9 +461,13 @@ fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
             config,
             screen: Arc::new(move || Ok(Box::new(d.clone()))),
             choose: chooser,
-            plan: None,
+            plan,
             fallback: None,
+            recipes,
             emit: Arc::new(move |e| {
+                if let Some(bar) = &bar {
+                    bar.post(e.clone());
+                }
                 let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(e);
             }),
         })
@@ -463,11 +486,16 @@ fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
         if *last {
             skip = desk.with(|w| w.did.len());
         }
-        send(request, &tag, if *last { mode } else { Mode::Live }, if *last { from } else { From::Person }, false);
+        if let Some(s) = show {
+            *s.to.lock().unwrap() = Some((handle.clone(), tag.clone()));
+            s.ask(request);
+        } else {
+            send(request, &tag, if *last { mode } else { Mode::Live }, if *last { from } else { From::Person }, false);
+        }
         let meanwhile = s.get("meanwhile").filter(|_| *last);
         let mut at = meanwhile.map(|m| Instant::now() + Duration::from_millis(m["ms"].as_u64().unwrap_or(200)));
         let (mut job, mut ended, mut second, mut second_done) = (None, None::<Instant>, None, false);
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + Duration::from_secs(std::env::var("CASES_WAIT").ok().and_then(|w| w.parse().ok()).unwrap_or(45));
         let (mut open, mut said_at) = (None, None::<Instant>);
         loop {
             if at.is_some_and(|t| Instant::now() >= t) {
@@ -503,6 +531,9 @@ fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
                         seen.asked = true;
                         seen.said += &format!("{question} {reason}\n");
                     }
+                    if show.is_some() {
+                        std::thread::sleep(Duration::from_millis(1500));
+                    }
                     // With something to be said meanwhile, the question of the first request is left open for it.
                     if meanwhile.is_some() && *last && Some(j) == job {
                         open = Some(ask);
@@ -527,6 +558,10 @@ fn run(case: &Value, home: &std::path::Path, chooser: Arc<dyn Model>) -> Seen {
                 _ => {}
             }
         }
+    }
+    if let Some(s) = show {
+        std::thread::sleep(Duration::from_millis(1700));
+        *s.to.lock().unwrap() = None;
     }
     handle.close();
     desk.with(|w| {
@@ -674,4 +709,100 @@ fn cases() {
     }
     println!("{} pass, {bad} fail", tried - bad);
     assert_eq!((failed, bad), (0, 0), "{failed} of {} cases fail, and {bad} of {tried} with a chooser that always picks; see BEHAVIOUR.md", results.len());
+}
+
+// ---- the benchmark ----------------------------------------------------------------------------------------------
+
+/// More than a thousand requests from `tests/bench.py`, each on a made-up computer. A measurement, not a pass or fail:
+/// `BENCH=file.jsonl BENCH_OUT=file cargo test --test cases bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement; see tests/bench.py"]
+fn bench() {
+    let file = std::fs::read_to_string(std::env::var("BENCH").expect("BENCH")).expect("the requests");
+    let all: Vec<Value> = file.lines().map(|l| serde_json::from_str(l).expect("a case")).collect();
+    let dir = std::env::temp_dir().join(format!("deepdive-bench-{}", std::process::id()));
+    std::env::set_var("DEEPDIVE_HOME", &dir);
+    // Each result at once as well, for whoever is watching.
+    let live = Mutex::new(std::fs::File::create(std::env::var("BENCH_OUT").expect("BENCH_OUT") + ".live").expect("the live results"));
+    let next = AtomicUsize::new(0);
+    let out: Mutex<Vec<(usize, String)>> = Mutex::default();
+    let show = std::env::var("BENCH_SHOW").is_ok().then(Show::new);
+    std::thread::scope(|scope| {
+        for _ in 0..if show.is_some() { 1 } else { THREADS } {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(case) = all.get(i) else { return };
+                if show.as_ref().is_some_and(|s| s.over.load(Ordering::SeqCst)) {
+                    return;
+                }
+                let begun = Instant::now();
+                let seen = run_with(case, &dir.join(i.to_string()), Arc::new(NoModel), None, vec![], show.as_ref());
+                let ms = begun.elapsed().as_millis() as u64;
+                let row = serde_json::json!({ "id": case["id"], "group": case["group"], "request": case["request"], "wrong": judge(case, &seen), "did": seen.did, "said": seen.said, "ok": seen.ok, "asked": seen.asked, "ms": ms });
+                let _ = std::io::Write::write_all(&mut *live.lock().unwrap(), format!("{row}\n").as_bytes());
+                out.lock().unwrap().push((i, row.to_string()));
+            });
+        }
+    });
+    if let Some(s) = &show {
+        s.bar.quit();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut out = out.into_inner().unwrap();
+    out.sort();
+    std::fs::write(std::env::var("BENCH_OUT").expect("BENCH_OUT"), out.into_iter().map(|r| r.1 + "\n").collect::<String>()).expect("the results");
+}
+
+/// A real model that is let to plan whatever its size, with what it wrote kept.
+struct Planner(Arc<dyn Model>, Mutex<Vec<String>>);
+impl Model for Planner {
+    fn label(&self) -> String {
+        self.0.label()
+    }
+    fn skills(&self) -> Skills {
+        Skills { plans: true, ..self.0.skills() }
+    }
+    fn choose(&self, a: &str, b: &str, c: &[String]) -> Result<Choice, ModelError> {
+        self.0.choose(a, b, c)
+    }
+    fn chat(&self, m: &[Message], most: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        let out = self.0.chat(m, most, piece);
+        self.1.lock().unwrap().push(format!("{} letters in: {out:?}", m.iter().map(|m| m.content.len()).sum::<usize>()));
+        out
+    }
+}
+
+/// The same requests with the skill folders and without, with the model that comes with DeepDive. `BENCH`, `BENCH_OUT`, and
+/// `SKILLS` for the folder.
+#[test]
+#[ignore = "a measurement that needs a real model"]
+fn trial() {
+    let file = std::fs::read_to_string(std::env::var("BENCH").expect("BENCH")).expect("the requests");
+    let all: Vec<Value> = file.lines().map(|l| serde_json::from_str(l).expect("a case")).collect();
+    let (skills, bad) = load_skills(std::path::Path::new(&std::env::var("SKILLS").expect("SKILLS")));
+    assert!(!skills.is_empty() && bad.is_empty(), "{bad:?}");
+    let model = deepdive_models::open("local", &Config::default()).expect("the model");
+    let dir = std::env::temp_dir().join(format!("deepdive-trial-{}", std::process::id()));
+    std::env::set_var("DEEPDIVE_HOME", &dir);
+    let out: Mutex<Vec<(usize, String)>> = Mutex::default();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(case) = all.get(i / 2) else { return };
+                let with = i % 2 == 1;
+                let (begun, planner) = (Instant::now(), Arc::new(Planner(model.clone(), Mutex::default())));
+                let seen = run_with(case, &dir.join(i.to_string()), Arc::new(NoModel), Some(planner.clone()), if with { skills.clone() } else { vec![] }, None);
+                let ms = begun.elapsed().as_millis() as u64;
+                let row = serde_json::json!({ "id": case["id"], "request": case["request"], "skill": with, "did": seen.did, "said": seen.said, "ok": seen.ok, "asked": seen.asked, "ms": ms, "wrote": *planner.1.lock().unwrap() });
+                out.lock().unwrap().push((i, row.to_string()));
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut out = out.into_inner().unwrap();
+    out.sort();
+    std::fs::write(std::env::var("BENCH_OUT").expect("BENCH_OUT"), out.into_iter().map(|r| r.1 + "\n").collect::<String>()).expect("the results");
 }

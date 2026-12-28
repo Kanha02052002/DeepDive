@@ -77,9 +77,9 @@ fn hit(h: &Hit) -> Row {
     let act = match h.kind {
         HitKind::App => Act::App(h.name.clone()),
         HitKind::File => Act::File { path: h.path.clone(), show: !h.open },
-        HitKind::Folder => Act::File { path: h.path.clone(), show: true },
+        HitKind::Folder => Act::File { path: h.path.clone(), show: false },
     };
-    Row { name, place: clean(&h.place), end: if h.kind == HitKind::App || h.open { "Open" } else { "Show in folder" }, act }
+    Row { name, place: clean(&h.place), end: if h.kind != HitKind::File || h.open { "Open" } else { "Show in folder" }, act }
 }
 
 /// Only what to look for: "can you search on google for red shoes" is "red shoes".

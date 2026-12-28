@@ -113,6 +113,31 @@ fn find(name: &str) -> Option<&'static Site> {
     SITES.iter().find(|s| s.names.iter().any(|n| n.eq_ignore_ascii_case(name)))
 }
 
+/// What the table of everyday words needs to know about places.
+pub fn site_name(said: &str) -> Option<&'static str> {
+    let said = without_browser(lead(said, &["the", "my"]).filter(|(_, r)| !r.is_empty()).map_or(said, |(_, r)| r));
+    find(said).filter(|_| !ordinary(said) && !said.eq_ignore_ascii_case("maps")).map(|s| s.names[0])
+}
+pub fn site_names() -> impl Iterator<Item = &'static str> {
+    SITES.iter().map(|s| s.names[0])
+}
+pub fn folder_name(said: &str) -> Option<&'static str> {
+    let name = tail(said, &["folder"]).map_or(said, |(r, _)| r);
+    FOLDERS.iter().find(|f| f.0.iter().any(|n| n.eq_ignore_ascii_case(name))).map(|f| f.2)
+}
+/// "Raised their prices again" says something about a site and is nothing to look for there.
+pub fn chatter(s: &str) -> bool {
+    words(s).iter().any(|w| ["is", "was", "are", "were", "has", "had", "their", "its", "again", "keeps", "raised", "went", "got", "annoying", "sucks", "should", "would", "isn", "doesn", "won"].contains(&w.as_str()))
+}
+/// Folders everyone has, by the word that is said for them.
+pub const FOLDER_WORDS: &[&str] = &["downloads", "documents", "pictures", "music", "videos", "desktop"];
+pub fn page_name(said: &str) -> Option<&'static str> {
+    PAGES.iter().find(|p| p.0.iter().any(|n| n.eq_ignore_ascii_case(said.trim()))).map(|p| p.0[0])
+}
+pub fn is_file_ending(end: &str) -> bool {
+    FILES.contains(&end)
+}
+
 /// Names that on their own are just as likely to be something on screen.
 fn ordinary(name: &str) -> bool {
     ["images", "map"].iter().any(|n| name.eq_ignore_ascii_case(n))
@@ -246,6 +271,15 @@ pub fn parse(s: &str) -> Option<Step> {
     if let Some((_, rest)) = lead(s, &["directions to", "directions from", "get directions to", "show me the way to", "show directions to", "navigate me to"]).filter(|(_, r)| !r.is_empty()) {
         return searching(&SITES[2], &format!("directions to {rest}"));
     }
+    // "Look up on YouTube how to lock a bike"
+    if let Some((_, rest)) = lead(s, &["look up", "search", "find", "look"]).and_then(|(_, r)| lead(r, &["on", "in"])) {
+        for (site, query) in site_first(rest) {
+            let query = lead(query, &["for"]).map_or(query, |(_, r)| r);
+            if !query.is_empty() && !ordinary(site.names[0]) {
+                return on(site, query);
+            }
+        }
+    }
     if let Some((_, rest)) = lead(s, &["search the web for", "search the internet for", "search online for", "search the web", "search the internet", "search online", "web search for", "web search", "do a web search for", "do a google search for", "google search for", "google for", "look up"]) {
         return match site_last(rest) {
             Some((query, site)) => on(site, query),
@@ -330,6 +364,17 @@ pub fn join(parts: Vec<String>) -> Vec<String> {
         out.push(part);
     }
     out
+}
+
+/// A search on the web, not only an address.
+pub fn is_search(step: &Step) -> bool {
+    step.kind == Kind::Web && step.raw.starts_with("search ")
+}
+
+/// The front page of a site that everybody knows, with nothing added to it.
+pub fn is_home(address: &str) -> bool {
+    let bare = |a: &str| a.trim_start_matches("https://").trim_start_matches("www.").trim_end_matches('/').to_ascii_lowercase();
+    SITES.iter().any(|s| bare(s.home) == bare(address))
 }
 
 /// "Search for cats" while a browser is in front: on the site that is open, if it is one with a search of its own.

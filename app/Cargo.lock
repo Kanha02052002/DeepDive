@@ -45,7 +45,9 @@ dependencies = [
 name = "deepdive-brain"
 version = "0.2.0"
 dependencies = [
+ "deepdive-models",
  "deepdive-types",
+ "deepdive-ui",
  "serde",
  "serde_json",
 ]

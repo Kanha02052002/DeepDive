@@ -138,6 +138,8 @@ pub enum Action {
     Reveal { path: String },
     /// Opens a document, picture, song or video in its usual program. Only what `safe_file` allows.
     OpenFile { path: String },
+    /// Opens a folder in File Explorer, so that what is in it can be seen. Only what `safe_folder` allows.
+    OpenFolder { path: String },
     /// Something for the whole computer, such as the volume.
     System { what: System, times: u32 },
     /// Changes a window itself. Closing is only ever an ordinary close request.
@@ -205,12 +207,22 @@ const PLAIN_FILES: &[&str] = &[
 
 /// May this file be opened in its usual program? Decided by its ending, on a full path to a drive of this computer.
 pub fn safe_file(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or("");
+    whole_path(path) && name.rsplit_once('.').is_some_and(|(_, e)| PLAIN_FILES.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A whole path on a drive, spelled plainly.
+fn whole_path(path: &str) -> bool {
     let b = path.as_bytes();
     let whole = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    let name = path.rsplit('\\').next().unwrap_or("");
     // A second colon would name a hidden stream inside the file, and Windows drops dots and spaces at the end.
-    let clean = !path[2.min(path.len())..].contains([':', '"', '/', '<', '>', '|', '?', '*']) && !path.chars().any(char::is_control) && !name.ends_with(['.', ' ']);
-    whole && clean && name.rsplit_once('.').is_some_and(|(_, e)| PLAIN_FILES.contains(&e.to_ascii_lowercase().as_str()))
+    whole && !path[2..].contains([':', '"', '/', '<', '>', '|', '?', '*']) && !path.chars().any(char::is_control) && !path.ends_with(['.', ' '])
+}
+
+/// May this be opened as a folder? Whether it is one has to be looked up as well. A name with ".{" can stand for a part of
+/// Windows instead of a folder.
+pub fn safe_folder(path: &str) -> bool {
+    whole_path(path) && !path.contains(".{")
 }
 
 /// What to look for on the disks.
@@ -222,8 +234,65 @@ pub struct Search {
     pub kinds: Vec<String>,
     pub folders_only: bool,
     pub most: usize,
-    /// Names that are spelled a little differently count too.
+    /// Names that are spelled a little differently count too, and those that have most of the words.
     pub near: bool,
+    /// A name that sounds the same counts: "cloud" and "Claude" are one word to the ear.
+    pub alike: bool,
+    /// Only on these disks, like "D:"; empty for all of them.
+    pub within: Vec<String>,
+}
+
+impl Search {
+    /// Do the words fit this name? Not the endings, nor whether it is a folder.
+    pub fn takes(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        self.words.iter().all(|w| name.contains(w.as_str())) || self.alike && self.sounds_like(&name) || self.near && self.close(&name)
+    }
+    /// The whole name, without its ending, sounds like the words but is written in another way.
+    pub fn sounds_like(&self, name: &str) -> bool {
+        let stem = name.rsplit_once('.').map_or(name, |(a, _)| a);
+        let (a, b): (Vec<&str>, Vec<&str>) = (stem.split_whitespace().collect(), self.words.iter().map(String::as_str).collect());
+        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a == b || alike(a, b)) && a != b
+    }
+    /// A slip in the spelling, or one word too many: "claude things" still finds "Claude".
+    fn close(&self, name: &str) -> bool {
+        let here: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+        if self.words.iter().all(|w| near(w, name).is_some() || here.iter().any(|h| alike(h, w))) {
+            return !self.words.is_empty();
+        }
+        let n = self.words.len();
+        let whole = self.words.iter().filter(|w| w.chars().count() >= 4 && here.contains(&w.as_str())).count();
+        n >= 2 && whole >= if n <= 3 { n - 1 } else { n.div_ceil(2) }
+    }
+}
+
+/// Two words that a person can hardly tell apart when they hear them.
+pub fn alike(a: &str, b: &str) -> bool {
+    fn bones(w: &str) -> String {
+        let w = w.to_lowercase().replace("ph", "f").replace("ck", "k").replace("qu", "k");
+        let w = w.strip_suffix('e').unwrap_or(&w);
+        let (mut out, mut vowel) = (String::new(), false);
+        for c in w.chars() {
+            let after = std::mem::replace(&mut vowel, "aeiouy".contains(c));
+            let c = match c {
+                // Where the vowels are matters ("cold" is not "cloud"), and whether they are bright or dark ("Clyde").
+                'a' | 'e' | 'i' | 'o' | 'u' | 'y' if after => continue,
+                'a' | 'o' | 'u' => 'a',
+                'e' | 'i' | 'y' => 'i',
+                'h' | 'w' => continue,
+                'c' | 'q' => 'k',
+                'z' => 's',
+                c => c,
+            };
+            if !out.ends_with(c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let (x, y) = (a.chars().count(), b.chars().count());
+    let ends = |w: &str| w.chars().filter(|c| "aeiou".contains(*c)).count();
+    x.min(y) >= 4 && x.abs_diff(y) <= 2 && ends(a).abs_diff(ends(b)) <= 1 && bones(a).chars().filter(|c| !"ai".contains(*c)).count() >= 3 && bones(a) == bones(b)
 }
 
 /// How many letters differ between `word` and the part of `name` that is most like it, when they are few enough for a slip
@@ -273,6 +342,8 @@ pub enum Fact {
     System,
     /// Programs using the most memory.
     Busy,
+    /// The time of day and the date.
+    Time,
 }
 
 /// Whether the person's own mouse, keyboard and front window may be used.
@@ -359,12 +430,21 @@ pub trait Screen {
     fn find_files(&mut self, _: &Search, _limit_ms: u32, _stopped: &(dyn Fn() -> bool + Sync), _found: &mut dyn FnMut(FoundFile)) -> bool {
         true
     }
+    /// What is directly in a folder, by name. Nothing is opened.
+    fn inside(&mut self, _folder: &str) -> Vec<FoundFile> {
+        vec![]
+    }
     /// One short sentence or a few lines.
     fn fact(&mut self, _: Fact) -> Result<String, ScreenError> {
         Err(ScreenError::Failed("this is not known here".into()))
     }
     fn apps(&mut self) -> Vec<String>;
     fn snapshot(&mut self, window: WindowId) -> Result<Snapshot, ScreenError>;
+    /// What this one window looks like, as a JPEG in base64, small enough to send to a model. Never written down anywhere, and
+    /// refused while a password field is shown.
+    fn picture(&mut self, _window: WindowId) -> Result<String, ScreenError> {
+        Err(ScreenError::Failed("pictures cannot be taken here".into()))
+    }
     fn act(&mut self, window: WindowId, action: &Action, way: Way) -> Result<Done, ScreenError>;
     fn undo(&mut self, undo: &Undo, way: Way) -> Result<(), ScreenError>;
     /// What a field or label says right now, for a check the person asked for. Refuses password fields.
@@ -374,15 +454,19 @@ pub trait Screen {
     fn wait_change(&mut self, window: WindowId, limit_ms: u32, stopped: &dyn Fn() -> bool) -> bool;
     /// Returns once the window has finished reacting, checking `stopped` often.
     fn wait_ready(&mut self, window: WindowId, limit_ms: u32, stopped: &dyn Fn() -> bool) -> Ready;
-    /// Waits for a window that was not in `before`, for example after a launch.
+    /// Waits for a window that was not in `before`, for example after a launch. None as soon as an older window of `app` has
+    /// come to the front instead, which is what a program does that was running already.
     fn wait_window(&mut self, before: &[WindowId], app: &str, limit_ms: u32, stopped: &dyn Fn() -> bool) -> Option<Window>;
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     /// "system", "user" or "assistant".
     pub role: String,
     pub content: String,
+    /// A JPEG in base64 that belongs to the words. Only for a model whose `Skills::sees` is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub picture: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +475,9 @@ pub struct Skills {
     pub plans: bool,
     /// Runs on this computer, so nothing on screen leaves it.
     pub local: bool,
+    /// Understands pictures.
+    #[serde(default)]
+    pub sees: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -428,6 +515,11 @@ pub trait Model: Send + Sync {
     fn skills(&self) -> Skills;
     /// Picks which option the request means. `window` is the window title.
     fn choose(&self, request: &str, window: &str, options: &[String]) -> Result<Choice, ModelError>;
+    /// A quick decision that has nothing to do with a control: which of `options` answers `question` about `about`? Only models
+    /// made for deciding take these; with any other one the caller goes on without.
+    fn weigh(&self, _question: &str, _about: &str, _options: &[String]) -> Result<Choice, ModelError> {
+        Err(ModelError::Failed("this model does not take quick decisions".into()))
+    }
     /// `piece` gets text as it arrives and returns false to stop early.
     fn chat(&self, messages: &[Message], max_tokens: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError>;
 }

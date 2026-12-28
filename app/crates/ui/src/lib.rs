@@ -153,6 +153,8 @@ impl Default for Services {
 struct Shared {
     queue: Mutex<VecDeque<Event>>,
     window: AtomicIsize,
+    /// What a test has typed so far.
+    typed: Mutex<String>,
 }
 
 /// Sends news to the interface from any thread, without waiting.
@@ -188,6 +190,23 @@ impl Poster {
         self.wake(WM_COMMAND, 7);
     }
 
+    /// For tests that show themselves: puts these words into the box, without taking the keyboard.
+    #[doc(hidden)]
+    pub fn type_in(&self, words: &str) {
+        *self.0.typed.lock().unwrap() = words.into();
+        self.wake(shell::WM_TYPE, 0);
+    }
+
+    #[doc(hidden)]
+    pub fn enter(&self) {
+        self.wake(shell::WM_TYPE, 1);
+    }
+
+    #[doc(hidden)]
+    pub fn ready(&self) -> bool {
+        self.0.window.load(Ordering::SeqCst) != 0
+    }
+
     #[doc(hidden)]
     pub fn menu(&self, what: usize) {
         self.wake(WM_COMMAND, what);
@@ -209,6 +228,13 @@ impl Ui {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         Self { config: config.clone(), send, services: Services::default(), shared: Arc::default() }
+    }
+
+    /// Leaves the keyboard and the shortcut alone, for tests that show themselves.
+    #[doc(hidden)]
+    pub fn hands_off(self) -> Self {
+        shell::HANDS_OFF.store(true, Ordering::SeqCst);
+        self
     }
 
     pub fn services(mut self, s: Services) -> Self {

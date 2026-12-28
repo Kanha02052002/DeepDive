@@ -21,7 +21,11 @@ fn volume(s: &str, raw: &str) -> Option<Step> {
         None => (s, 5),
     };
     if let Some((_, rest)) = lead(s, &["set", "change", "turn", "put"]).and_then(|(_, r)| lead(r, NAMES)).or_else(|| lead(s, NAMES)) {
-        let rest = lead(rest, &["up to", "down to", "to", "at"]).map_or(rest, |(_, r)| r);
+        // "Volume down by 20"
+        if let Some((way, n)) = lead(rest, &["up by", "down by", "up", "down"]).and_then(|(w, r)| Some((w, crate::steps::number(r.trim_end_matches(['%', ' ']).trim_end_matches(" percent"))?))).filter(|(_, n)| (1..=100).contains(n)) {
+            return if way.to_lowercase().starts_with("up") { system(raw, "turn the volume up", &[(VolumeUp, n)]) } else { system(raw, "turn the volume down", &[(VolumeDown, n)]) };
+        }
+        let rest = lead(rest, &["up to", "down to", "to", "too", "at"]).map_or(rest, |(_, r)| r);
         let number = tail(rest.trim_end_matches(['%', ' ']), &["percent"]).map_or(rest.trim_end_matches(['%', ' ']), |(r, _)| r);
         let named = if is(number, &["half", "halfway", "the middle"]) { Some(50) } else if is(number, &["full", "max", "maximum", "the maximum"]) { Some(100) } else { None };
         if let Some(n) = named.or_else(|| crate::steps::number(number)) {
@@ -104,7 +108,7 @@ fn frame(s: &str, raw: &str) -> Option<Step> {
 }
 
 pub fn parse(s: &str, raw: &str) -> Option<Step> {
-    if is(s, &["take a screenshot", "take screenshot", "screenshot", "take a screen shot", "capture the screen", "open snipping tool", "snip the screen"]) {
+    if is(s, &["take a screenshot", "take screenshot", "screenshot", "take a screen shot", "capture the screen", "snip the screen"]) {
         return Some(Step { target: "open the screenshot tool".into(), text: "ms-screenclip:".into(), ..Step::new(Kind::Web, raw) });
     }
     if is(s, &["lock the computer", "lock my computer", "lock the pc", "lock my pc", "lock computer", "lock the screen", "lock windows"]) {
