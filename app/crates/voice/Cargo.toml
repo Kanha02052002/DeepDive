@@ -1,0 +1,19 @@
+[package]
+name = "deepdive-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deepdive-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The wave format that every speech stream carries, and language names to language numbers.
+windows = { workspace = true, features = ["Win32_Media_Audio", "Win32_Globalization"] }
+# `#[implement]` names this crate directly. Already in the tree through `windows`.
+windows-core = "0.58"
+
+# Its own `main`, because the test program must also be able to act as the helper process.
+[[test]]
+name = "voice"
+harness = false

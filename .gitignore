@@ -1,0 +1,20 @@
+# Built programs and what building leaves behind
+/bin/
+/target*/
+/app/target/
+/work/
+/old/
+__pycache__/
+
+# Downloaded: the language model, llama.cpp and the voices (see README.md)
+/models/
+/runtime/
+/voices/kitten-nano/
+
+# What was asked and done on this computer
+/logs/
+/runs/
+*.jsonl
+!/app/crates/models/src/eval.jsonl
+
+.claude/

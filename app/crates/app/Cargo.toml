@@ -1,0 +1,25 @@
+[package]
+name = "deepdive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# `deepdive` is the command line; `deepdive-app` is the island and has no console window.
+[[bin]]
+name = "deepdive"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "deepdive-app"
+path = "src/bin/app.rs"
+
+[dependencies]
+deepdive-types.workspace = true
+deepdive-screen.workspace = true
+deepdive-brain.workspace = true
+deepdive-models.workspace = true
+deepdive-ui.workspace = true
+deepdive-voice.workspace = true
+deepdive-links.workspace = true
+serde_json.workspace = true
+windows.workspace = true

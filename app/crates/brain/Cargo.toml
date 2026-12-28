@@ -1,0 +1,10 @@
+[package]
+name = "deepdive-brain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deepdive-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true

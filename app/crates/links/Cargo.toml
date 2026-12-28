@@ -1,0 +1,19 @@
+[package]
+name = "deepdive-links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deepdive-types.workspace = true
+deepdive-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows = { workspace = true, features = [
+  "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_IO", "Win32_System_Pipes",
+] }
+
+# Its own main, because it also plays the MCP server that a real client starts and talks to over stdio.
+[[test]]
+name = "stdio"
+harness = false

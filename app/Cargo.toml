@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+deepdive-types = { path = "crates/types" }
+deepdive-screen = { path = "crates/screen" }
+deepdive-brain = { path = "crates/brain" }
+deepdive-models = { path = "crates/models" }
+deepdive-ui = { path = "crates/ui" }
+deepdive-voice = { path = "crates/voice" }
+deepdive-links = { path = "crates/links" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+# 0.58 on purpose: later versions need a full MinGW `dlltool`, which the rustup gnu toolchain does not ship.
+[workspace.dependencies.windows]
+version = "0.58"
+features = [
+  "implement",
+  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Speech", "Win32_Networking_WinHttp",
+  "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_ProcessStatus",
+  "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

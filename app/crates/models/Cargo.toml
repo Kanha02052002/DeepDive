@@ -1,0 +1,11 @@
+[package]
+name = "deepdive-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deepdive-types.workspace = true
+serde_json.workspace = true
+# Two more parts of the same crate: Unicode clean-up of window titles, and random bytes for the bundled server's key.
+windows = { workspace = true, features = ["Win32_Globalization", "Win32_Security_Cryptography"] }

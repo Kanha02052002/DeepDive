@@ -1,0 +1,33 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DeepDive logo</title>
+<style>
+*{box-sizing:border-box;margin:0}body{font:400 14px/1.5 "Segoe UI Variable Text","Segoe UI",sans-serif;background:#f3f3f2;color:#1c1d1f;padding:24px}
+h1{font-size:16px;font-weight:600;margin-bottom:16px}.top{display:flex;align-items:center;gap:16px;margin-bottom:16px;flex-wrap:wrap}.top h1{margin:0}button{font:inherit;height:32px;padding:0 14px;border:0;border-radius:9px;background:#1c1d1f;color:#fff;cursor:pointer}#fps{color:#5b5d61;font-variant-numeric:tabular-nums}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}.p{border-radius:14px;padding:24px;display:flex;align-items:center;justify-content:center;gap:28px;min-height:260px;flex-wrap:wrap}.dk{background:#1f2124;color:#edeeef}.lt{background:#fff;color:#1b1c1e;border:1px solid #0000000f}
+svg{display:block;overflow:visible;flex:none;cursor:pointer}.w{font-size:30px;font-weight:600;letter-spacing:-.01em;margin-left:-12px}.s{min-height:104px;gap:24px}
+.bar{width:260px;border-radius:8px 8px 0 0;background:#2b2d30;height:36px;display:flex;align-items:center;gap:8px;padding:0 12px;font-size:12px}
+</style></head><body>
+<div class="top"><h1>DeepDive logo</h1><button id="again">Play again</button><span id="fps"></span></div>
+<div class="g"><div class="p dk"><svg data-z="132"></svg></div><div class="p lt"><svg data-z="132"></svg></div>
+<div class="p dk s"><svg data-z="48"></svg><span class="w">DeepDive</span></div><div class="p lt s"><svg data-z="48"></svg><span class="w">DeepDive</span></div>
+<div class="p dk s"><svg data-z="32"></svg><svg data-z="24"></svg><svg data-z="16"></svg><div class="bar"><svg data-z="16"></svg>DeepDive settings</div></div><div class="p lt s"><svg data-z="32"></svg><svg data-z="24"></svg><svg data-z="16"></svg></div></div>
+<script>
+const D=(x,y,w,h,r)=>`M${x+r} ${y}H${x+w-h/2}a${h/2} ${h/2} 0 0 1 0 ${h}H${x+r}a${r} ${r} 0 0 1 ${-r} ${-r}V${y+r}a${r} ${r} 0 0 1 ${r} ${-r}z`;
+const all=[...document.querySelectorAll('svg')].map((s,i)=>{const z=+s.dataset.z,small=z<=24,w=small?3.8:2.9,o=small?[4.4,5.2,22.6,21.6,1.2]:[6.4,6.4,19.4,19.2,1.4];
+ s.setAttribute('viewBox','0 0 32 32');s.setAttribute('width',z);s.setAttribute('height',z);s.setAttribute('role','img');s.setAttribute('aria-label','DeepDive');
+ s.innerHTML=`<path class="r" d="${D(1,1,30,30,3)}" fill="none" stroke="#f5c542"/><path class="r" d="${D(1,1,30,30,3)}" fill="none" stroke="#f5c542"/><path d="${D(1,1,30,30,4)}" fill="#111214"/><clipPath id="k${i}"><path d="${D(...o)}"/></clipPath><path class="wa" clip-path="url(#k${i})" fill="#e9ebee"/><path class="f" d="${D(...o)}" fill="none" stroke="#f5c542" stroke-width="${w}" stroke-linejoin="round" pathLength="100" stroke-dasharray="100"/>`;
+ const m={s,small,z,a:s.querySelector('.wa'),f:s.querySelector('.f'),r:s.querySelectorAll('.r'),t:0,lean:0,v:0,lv:0,rough:0,first:1,run:1};
+ s.onpointerenter=()=>{if(m.t>1.6){m.v+=(m.lean>0?-1:1)*3.2;m.rough=1;m.ring=m.t;m.run=1;go()}};return m});
+const out=x=>1-Math.pow(1-Math.min(1,Math.max(0,x)),3);
+function draw(m,dt){m.t+=dt;const n=Math.ceil(dt/.008)||1;for(let i=0;i<n;i++){const h=dt/n;m.v+=(-46*m.lean-3.4*m.v)*h;m.lean+=m.v*h}
+ if(m.first&&m.t>.3){m.v+=2.8;m.rough=1;m.first=0;m.ring=.55}
+ m.rough*=Math.exp(-dt*1.9);m.lv=out((m.t-.25)/.9);const base=27-m.lv*10.6,k=m.small?0:1,A=(k*1.5+m.rough*1.5)*m.lv,T=m.t*5*Math.min(1,m.rough*3);
+ let p='';for(let i=0;i<=20;i++){const x=i*1.6,y=base-Math.sin(x/32*Math.PI*2+.6+m.rough*Math.sin(T))*A-Math.tan(m.lean*.7+(m.small?.09:0))*(x-16);p+=(i?'L':'M')+x.toFixed(2)+' '+y.toFixed(2)}
+ m.a.setAttribute('d',p+'V34H0z');m.f.setAttribute('stroke-dasharray',m.t<.6?'100':'none');m.f.setAttribute('stroke-dashoffset',m.t<.6?100-100*out(m.t/.6):0);
+ m.r.forEach((r,i)=>{const q=(m.t-(m.ring??9)-i*.22)/.95,on=q>0&&q<1,e=out(q),c=1+.34*e;r.setAttribute('stroke-opacity',on?(1-q)*.75:0);r.setAttribute('stroke-width',1.1/c);r.setAttribute('transform',`translate(${16-16*c} ${16-16*c}) scale(${c})`)});
+ if(m.t>2.2&&Math.abs(m.lean)<.004&&Math.abs(m.v)<.03&&m.rough<.02&&m.t-(m.ring||0)>1.3){m.lean=m.v=m.rough=0;m.run=0}}
+let last=0,going=0,fr=0,since=0,low=1e9;const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+function go(){if(!going){going=1;last=0;fr=0;since=performance.now();requestAnimationFrame(tick)}}
+function tick(t){const dt=last?Math.min(.05,(t-last)/1000):.008;last=t;fr++;all.forEach(m=>m.run&&draw(m,dt));if(all.some(m=>m.run))requestAnimationFrame(tick);else{going=0;const s=(performance.now()-since)/1000;window.fps=fr/s;document.getElementById('fps').textContent=`${Math.round(fr/s)} frames a second, now at rest`}}
+function play(){all.forEach(m=>Object.assign(m,{t:0,lean:0,v:0,rough:0,first:1,ring:undefined,run:1}));if(still){for(let i=0;i<500;i++)all.forEach(m=>draw(m,.01))}else go()}
+document.getElementById('again').onclick=play;play();
+</script></body></html>
