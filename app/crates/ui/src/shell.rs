@@ -2,10 +2,11 @@
 //! handled one at a time outside them, so nothing is ever entered twice.
 
 use crate::access;
-use crate::companion::{Companion, Mood};
+use crate::companion::Companion;
 use crate::pick::Hit;
 use crate::edit;
-use crate::paint::R;
+use crate::mark::Kind;
+use crate::paint::{Canvas, R};
 use crate::scene::{self, Env, What};
 use crate::settings::Settings;
 use crate::stage::{Stage, FIELD_PAD};
@@ -23,6 +24,9 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Power::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -41,9 +45,11 @@ const TRAY_KEY: u32 = NIN_SELECT | NINF_KEY;
 const T_HOLD: usize = 1;
 const T_ARM: usize = 2;
 const T_HIDE: usize = 3;
-const T_BEAT: usize = 4;
 const T_MODAL: usize = 5;
 const T_NEAR: usize = 6;
+const T_REST: usize = 7;
+/// Between two frames of the mark at rest, in thousandths of a second.
+const REST_MS: u32 = 100;
 /// A shorter press is a tap.
 const TAP: Duration = Duration::from_millis(250);
 
@@ -57,6 +63,9 @@ pub enum In {
     Wake,
     Hotkey,
     Timer(usize),
+    /// The screen is on.
+    Screen(bool),
+    Locked(bool),
     Tray(u32),
     Menu(u32),
     Front(isize),
@@ -136,6 +145,9 @@ pub struct App {
     pub text: Text,
     pub prefs: Prefs,
     island: Surface,
+    /// The shadows, below the island in a window that clicks go through.
+    shade: Surface,
+    shade_drawn: Vec<(R, bool, f32)>,
     monitor: Monitor,
     /// Where the island hangs from.
     anchor: (f32, f32),
@@ -168,7 +180,13 @@ pub struct App {
     last: Option<Instant>,
     start: Instant,
     full_screen: bool,
-    hidden: bool,
+    /// Nobody can see it: the screen is off, or locked.
+    dark: bool,
+    locked: bool,
+    power: Option<HPOWERNOTIFY>,
+    /// The mark's timer runs. What it has drawn is kept until anything else changes, so a round is drawn only once.
+    turning: bool,
+    round: Vec<Vec<u8>>,
     hook: HWINEVENTHOOK,
     announced: Option<View>,
 }
@@ -204,6 +222,8 @@ extern "system" fn island_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESUL
         WM_TIMER => In::Timer(wp.0),
         WM_TRAY => In::Tray(l.0 as u32 & 0xFFFF),
         WM_BAR if wp.0 as u32 == ABN_FULLSCREENAPP => In::FullScreen(l.0 != 0),
+        WM_WTSSESSION_CHANGE if matches!(wp.0 as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) => In::Locked(wp.0 as u32 == WTS_SESSION_LOCK),
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => In::Screen(unsafe { (*(l.0 as *const POWERBROADCAST_SETTING)).Data[0] } != 0),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED | WM_THEMECHANGED | WM_SYSCOLORCHANGE => In::Changed,
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
@@ -285,6 +305,7 @@ fn class(name: windows::core::PCWSTR, proc: WNDPROC) {
 pub fn run(config: Config, send: Arc<dyn Fn(Command) + Send + Sync>, services: Arc<Services>, shared: Arc<Shared>) -> windows::core::Result<()> {
     class(w!("DeepDiveIsland"), Some(island_proc));
     class(w!("DeepDivePassive"), Some(passive_proc));
+    class(w!("DeepDiveShade"), Some(passive_proc));
     class(w!("DeepDiveBox"), Some(host_proc));
     crate::settings::register();
     let app = App::new(config, send, services, shared.clone())?;
@@ -336,6 +357,10 @@ impl Drop for App {
         unsafe {
             let _ = UnhookWinEvent(self.hook);
             let _ = UnregisterHotKey(self.island.hwnd, 1);
+            let _ = WTSUnRegisterSessionNotification(self.island.hwnd);
+            if let Some(p) = self.power {
+                let _ = UnregisterPowerSettingNotification(p);
+            }
             let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.island.hwnd, ..Default::default() };
             SHAppBarMessage(ABM_REMOVE, &mut bar);
             let _ = DestroyWindow(self.host);
@@ -349,16 +374,19 @@ impl App {
     fn new(config: Config, send: Arc<dyn Fn(Command) + Send + Sync>, services: Arc<Services>, shared: Arc<Shared>) -> windows::core::Result<Self> {
         let prefs = prefs();
         let monitor = monitor_of(None).ok_or_else(windows::core::Error::from_win32)?;
-        let island = Surface::new(w!("DeepDiveIsland"), w!("DeepDive"), true, None)?;
+        // Windows keeps a window above the one that owns it.
+        let shade = Surface::new(w!("DeepDiveShade"), w!("DeepDive shadow"), false, None)?;
+        let island = Surface::new(w!("DeepDiveIsland"), w!("DeepDive"), true, Some(shade.hwnd))?;
         let companion_win = Surface::new(w!("DeepDivePassive"), w!("DeepDive pointer"), false, None)?;
         edit::set_theme(&prefs.theme);
         let (host, edit) = unsafe {
             let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
             let host = CreateWindowExW(ex, w!("DeepDiveBox"), w!("DeepDive, type a request"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, island.hwnd, None, instance(), None)?;
-            (host, edit::make(host, "Ask, or say what to do", "Request", false)?)
+            (host, edit::make(host, "Ask, or say what to do", "Request", edit::Kind::Line)?)
         };
         edit::give_arrows(edit);
         let mut story = Story::new(config.mode, &config.shortcut);
+        story.send = config.voice.send;
         let tray = Tray::new(island.hwnd, monitor.scale);
         let key = parse_shortcut(&config.shortcut).unwrap_or_default();
         story.shortcut_taken = !register(island.hwnd, key);
@@ -367,11 +395,16 @@ impl App {
             SHAppBarMessage(ABM_NEW, &mut bar); // only to be told about full-screen programs; no space is reserved
             SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(front_changed), 0, 0, WINEVENT_OUTOFCONTEXT)
         };
+        // To be told when nobody can see the island, so that its mark can stand still.
+        let power = unsafe {
+            let _ = WTSRegisterSessionNotification(island.hwnd, NOTIFY_FOR_THIS_SESSION);
+            RegisterPowerSettingNotification(HANDLE(island.hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE).ok()
+        };
         let mut app = Self {
-            story, stage: Stage::new(), text: Text::new(), prefs, island, monitor, anchor: (0.0, 0.0), scroll: 0.0, inside: false, near: false, companion: Companion::new(),
-            companion_win, ring: Vec::new(), ring_drawn: (None, 0.0), host, edit, edit_font: Font { px: 0, bold: false }, edit_at: None, tray, config,
+            story, stage: Stage::new(), text: Text::new(), prefs, island, shade, shade_drawn: Vec::new(), monitor, anchor: (0.0, 0.0), scroll: 0.0, inside: false, near: false, companion: Companion::new(),
+            companion_win, ring: Vec::new(), ring_drawn: (None, 0.0), host, edit, edit_font: Font::default(), edit_at: None, tray, config,
             send, services, shared, before: HWND::default(), held: None, down: None, talking: false, key, settings: None, moving: false, last: None,
-            start: Instant::now(), full_screen: false, hidden: false, hook, announced: None,
+            start: Instant::now(), full_screen: false, dark: false, locked: false, power, turning: false, round: Vec::new(), hook, announced: None,
         };
         if app.story.shortcut_taken {
             let text = format!("{} is used by another program, so the shortcut is off. Choose another one in Settings", app.story.shortcut);
@@ -400,8 +433,8 @@ impl App {
 
     fn settle_on(&mut self, m: Monitor) {
         self.monitor = m;
-        let (p, edge) = (self.place(), (24.0 * m.scale).round());
-        self.anchor = ((m.free.x + edge + (m.free.w - 2.0 * edge) * p).round(), m.free.y);
+        let (p, edge) = (self.place(), (scene::SIDE * m.scale).round());
+        self.anchor = ((m.free.x + edge + (m.free.w - 2.0 * edge) * p).round(), m.free.y + (scene::TOP * m.scale).round());
     }
 
     fn follow(&mut self, window: Option<HWND>) {
@@ -463,13 +496,9 @@ impl App {
                 self.stop_timer(T_HIDE);
                 if self.inside || self.stage.touch.hover.is_some() || self.stage.touch.focus.is_some() {
                     self.timer(T_HIDE, 2000);
-                } else if matches!(self.story.view(), View::Done(_) | View::Reply(_)) {
+                } else if matches!(self.story.view(), View::Done(_) | View::Reply(_) | View::Problem(_)) {
                     return self.act(Act::Close);
                 }
-            }
-            In::Timer(T_BEAT) => {
-                self.companion.beat = self.companion.beat.wrapping_add(1);
-                self.wake_frames();
             }
             In::Timer(T_NEAR) => {
                 self.stop_timer(T_NEAR);
@@ -485,7 +514,16 @@ impl App {
                     self.frame();
                 }
             }
+            In::Timer(T_REST) => self.turn(),
             In::Timer(_) => {}
+            In::Screen(on) => {
+                self.dark = !on;
+                self.keep_turning();
+            }
+            In::Locked(on) => {
+                self.locked = on;
+                self.keep_turning();
+            }
             In::Tray(m) => match m {
                 // A click, or Enter or Space on the icon.
                 NIN_SELECT | TRAY_KEY => return self.summon(),
@@ -629,12 +667,14 @@ impl App {
         if let Event::Loudness { level } = e {
             let over = self.story.hear(level);
             self.stage.level = level;
-            self.companion.hear(level);
             self.wake_frames();
             if over {
                 self.act(Act::Talk(false));
             }
             return;
+        }
+        if let Event::NameHeard { text, ok } = &e {
+            return self.with_settings(|s, a| s.heard(text, *ok, a));
         }
         let acted = matches!(e, Event::State { state: State::Acting });
         let window = if let Event::Following { window: Some(w) } = &e { Some(w.id) } else { None };
@@ -663,7 +703,7 @@ impl App {
             }
             a => a,
         };
-        let opened = a == Act::Open;
+        let opened = matches!(a, Act::Open | Act::Again(_));
         if let (Act::Open, View::Asking(_)) = (&a, self.story.view()) {
             // The shortcut or the tray while a question is up: answer it with the keyboard.
             self.take_keyboard(self.island.hwnd);
@@ -717,7 +757,7 @@ impl App {
     /// Says which line Enter takes, for someone who cannot see it. The keyboard itself stays in the text box.
     fn tell_row(&self) {
         let row = self.story.pick.and_then(|p| self.stage.item(("row", p as u32)));
-        if let Some(What::Row { name, place, end, .. }) = row.map(|i| &i.what) {
+        if let Some(What::Chip { name, place, end, .. }) = row.map(|i| &i.what) {
             access::tell(self.island.hwnd, &format!("{name}, {place}, {end}"), true);
         }
     }
@@ -776,7 +816,7 @@ impl App {
     }
 
     fn home(&self) -> (f32, f32) {
-        (self.anchor.0 + self.stage.shape().x + self.stage.shape().w / 2.0, self.anchor.1 + 30.0 * self.monitor.scale)
+        (self.anchor.0 + self.stage.shape().x + self.stage.shape().w / 2.0, self.anchor.1 + self.stage.shape().h / 2.0)
     }
 
     fn holding(&mut self) {
@@ -953,6 +993,9 @@ impl App {
                     let n = self.story.job(id).map_or(0, |j| j.reply.len() as u32);
                     self.timer(T_HIDE, 8000 + 60 * n);
                 }
+                // Nothing went wrong that has to be read, or the person wants the screen to be empty again.
+                View::Problem(0) => self.timer(T_HIDE, 10_000),
+                View::Problem(_) if self.config.look.hide => self.timer(T_HIDE, 30_000),
                 _ => {}
             }
             if self.stage.touch.focus.is_some() && view != View::Typing {
@@ -971,21 +1014,20 @@ impl App {
             self.timer(T_ARM, GUARD_MS as u32 + 10);
         }
         let near = self.near || unsafe { GetForegroundWindow() } == self.island.hwnd;
-        let env = Env { near, room: (self.monitor.free.w, self.monitor.free.h), scale: self.monitor.scale, text: self.prefs.zoom, place: self.place(), scroll: self.scroll, now };
+        // A full-screen film or game is left alone unless there is something to say.
+        let hide = self.full_screen || self.config.look.hide && self.story.behind_count() == 0;
+        let env = Env { near, hide, room: (self.monitor.free.w, self.monitor.free.h), scale: self.monitor.scale, text: self.prefs.zoom, place: self.place(), scroll: self.scroll, now };
         let s = scene::layout(&self.story, &env, &self.text);
         self.scroll = self.scroll.min(s.scroll_max);
         if self.stage.touch.focus.is_none() && unsafe { GetForegroundWindow() } == self.island.hwnd {
             self.stage.touch.focus = s.first;
         }
-        let motion = self.motion();
+        let (motion, kind) = (self.motion(), Kind::of(&self.config.look.mark));
+        (self.stage.mark.kind, self.companion.kind) = (kind, kind);
         self.stage.show(s, env.place, env.scale, motion);
-        let beats = self.companion.mood == Mood::Thinking && !self.companion.gone();
-        if beats && motion { self.timer(T_BEAT, 280) } else { self.stop_timer(T_BEAT) }
-        // A full-screen film or game is left alone unless there is something to say.
-        self.hidden = self.full_screen && view == View::Rest;
         self.guide_companion(view);
         self.place_box(false);
-        self.tray.show(self.story.mode, view, self.story.behind_count());
+        self.tray.show(self.story.mode, view, self.story.behind_count(), kind);
         self.describe();
         self.wake_frames();
     }
@@ -1002,20 +1044,19 @@ impl App {
         }
         let ring = self.companion.ring.is_some() && !self.companion.gone();
         let guiding = matches!(view, View::Done(id) if self.story.job(id).is_some_and(|j| j.mode == Some(Mode::Guide)));
-        let (mood, words) = match view {
-            View::Listening if self.story.ear == Ear::On => (Mood::Listening, "Listening"),
-            View::Listening | View::Thinking => (Mood::Thinking, "Thinking"),
-            View::Working(_) if ring => (if self.story.state == State::Acting { Mood::Acting } else { Mood::Calm }, ""),
-            View::Working(_) => (Mood::Thinking, "Thinking"),
-            View::Asking(_) if ring => (Mood::Asking, ""),
-            View::Done(_) if ring && guiding => (Mood::Calm, ""),
+        let words = match view {
+            View::Listening if self.story.ear == Ear::On => "Listening",
+            View::Working(_) if ring => "",
+            View::Listening | View::Thinking | View::Working(_) => "Thinking",
+            View::Asking(_) if ring => "",
+            View::Done(_) if ring && guiding => "",
             _ => {
                 self.companion.leave();
                 return;
             }
         };
-        let changed = self.companion.mood != mood || self.companion.gone();
-        self.companion.mood = mood;
+        let changed = self.companion.waits != words || self.companion.gone();
+        self.companion.waits = words;
         if changed && !words.is_empty() {
             let mut p = POINT::default();
             unsafe {
@@ -1071,12 +1112,8 @@ impl App {
         self.last = Some(t);
         let motion = self.motion();
         let mut more = self.stage.tick(dt);
-        if !motion {
-            self.stage.finish();
-            more = !self.stage.still();
-        }
         let theme = self.prefs.theme;
-        if self.hidden {
+        if self.stage.gone() {
             self.island.hide();
         } else {
             let b = self.stage.bounds();
@@ -1087,6 +1124,7 @@ impl App {
                 stage.draw(c, &theme, text);
             });
         }
+        self.shade_frame(!more);
         more |= self.companion_frame(dt, motion);
         FRAMES.fetch_add(1, Relaxed);
         FRAME_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
@@ -1096,6 +1134,74 @@ impl App {
             self.place_box(true);
             self.text.forget_lines();
         }
+        self.round.clear();
+        self.keep_turning();
+    }
+
+    fn turns(&self) -> bool {
+        self.stage.turns(!self.dark && !self.locked)
+    }
+
+    /// Starts or stops the timer of the mark. Without it nothing is drawn at rest.
+    fn keep_turning(&mut self) {
+        let on = self.turns();
+        if on != self.turning {
+            self.turning = on;
+            if on {
+                self.timer(T_REST, REST_MS);
+            } else {
+                self.stop_timer(T_REST);
+                if self.stage.mark.rests() && !self.stage.gone() {
+                    self.stage.mark.finish();
+                    self.wake_frames(); // once more, as it stands
+                }
+            }
+        }
+    }
+
+    /// The next frame of the mark at rest.
+    fn turn(&mut self) {
+        if !self.turns() {
+            return self.keep_turning();
+        }
+        self.stage.mark.turn(!self.moving);
+        if self.moving {
+            return; // drawn along with everything else
+        }
+        let t = Instant::now();
+        let (Some(at), b) = (self.stage.mark_at(), self.stage.bounds()) else { return };
+        let n = self.stage.mark.frame();
+        self.round.resize(crate::mark::ROUND, Vec::new());
+        if self.round[n].is_empty() {
+            let mut px = vec![0u8; (at.w * at.h * 4.0) as usize];
+            if let Some(mut c) = Canvas::new(&mut px, at.w as u32, at.h as u32, -at.x, -at.y) {
+                self.stage.draw(&mut c, &self.prefs.theme, &self.text);
+            }
+            self.round[n] = px;
+        }
+        self.island.patch((at.x - b.x) as i32, (at.y - b.y) as i32, at.w as i32, &self.round[n]);
+        FRAMES.fetch_add(1, Relaxed);
+        FRAME_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// Draws the shadows again when what throws them has moved.
+    fn shade_frame(&mut self, exact: bool) {
+        let theme = self.prefs.theme;
+        let throws = if theme.high_contrast { Vec::new() } else { self.stage.throws() };
+        if throws.is_empty() {
+            self.shade.hide();
+        } else if throws != self.shade_drawn || !self.shade.shown {
+            // Not onto the next screen, nor above the top edge.
+            let (b, m) = (self.stage.shade_bounds(), self.monitor.whole);
+            let (x, y) = ((self.anchor.0 + b.x).max(m.x), (self.anchor.1 + b.y).max(m.y));
+            let at = R::new(x, y, (self.anchor.0 + b.right()).min(m.right()) - x, (self.anchor.1 + b.bottom()).min(m.bottom()) - y);
+            let (stage, anchor) = (&self.stage, self.anchor);
+            self.shade.show(at, exact, |c| {
+                (c.ox, c.oy) = (anchor.0 - at.x, anchor.1 - at.y);
+                stage.shade(c, &theme);
+            });
+        }
+        self.shade_drawn = throws;
     }
 
     fn companion_frame(&mut self, dt: f32, motion: bool) -> bool {
@@ -1121,7 +1227,7 @@ impl App {
             (k.ox, k.oy) = (-b.x, -b.y);
             c.draw(k, &theme, text);
         });
-        let ring = (c.ring, c.ring_alpha.at);
+        let ring = (c.ring, c.ring_alpha.at + c.pressed());
         if ring != self.ring_drawn {
             self.ring_drawn = ring;
             match c.strips().filter(|_| ring.1 > 0.0) {
@@ -1133,7 +1239,8 @@ impl App {
                             Err(_) => return more,
                         }
                     }
-                    for (s, r) in self.ring.iter_mut().zip(strips) {
+                    let none = R::default();
+                    for (s, r) in self.ring.iter_mut().zip(strips.into_iter().chain(std::iter::repeat(none))) {
                         if r.w < 1.0 || r.h < 1.0 {
                             s.hide();
                             continue;
@@ -1165,6 +1272,7 @@ impl App {
         f(&mut c);
         c.save().map_err(|e| format!("The settings could not be saved. {e}"))?;
         let old = std::mem::replace(&mut self.config, c);
+        self.story.send = self.config.voice.send;
         if old.look.place != self.config.look.place || old.look.follow_screen != self.config.look.follow_screen {
             let near = self.story.target.map(|h| HWND(h as _));
             let m = monitor_of(near.filter(|_| self.config.look.follow_screen)).unwrap_or(self.monitor);

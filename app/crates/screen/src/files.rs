@@ -41,7 +41,7 @@ fn fits(name: &str, folder: bool, s: &Search) -> bool {
     }
     let name = name.to_lowercase();
     let ending = |k: &String| name.len() > k.len() && name.ends_with(k.as_str()) && name.as_bytes()[name.len() - k.len() - 1] == b'.';
-    (s.kinds.is_empty() || s.kinds.iter().any(ending)) && s.words.iter().all(|w| name.contains(w.as_str()))
+    (s.kinds.is_empty() || s.kinds.iter().any(ending)) && s.words.iter().all(|w| if s.near { deepdive_types::near(w, &name).is_some() } else { name.contains(w.as_str()) })
 }
 
 /// Reads one folder. Returns the folders in it.
@@ -186,7 +186,7 @@ mod tests {
     use super::*;
 
     fn s(words: &[&str], kinds: &[&str]) -> Search {
-        Search { words: words.iter().map(|w| w.to_string()).collect(), kinds: kinds.iter().map(|w| w.to_string()).collect(), folders_only: false, most: 50 }
+        Search { words: words.iter().map(|w| w.to_string()).collect(), kinds: kinds.iter().map(|w| w.to_string()).collect(), folders_only: false, most: 50, near: false }
     }
 
     #[test]
@@ -196,6 +196,8 @@ mod tests {
         assert!(!fits("wwepdf", false, &s(&["wwe"], &["pdf"])));
         assert!(!fits("pdf", false, &s(&[], &["pdf"])));
         assert!(fits("College photos", true, &s(&["photos", "college"], &[])));
+        assert!(!fits("Cyberpunk 2077", true, &s(&["cypberpunk"], &[])));
+        assert!(fits("Cyberpunk 2077", true, &Search { near: true, ..s(&["cypberpunk"], &[]) }));
         assert!(!fits("wwe", false, &Search { folders_only: true, ..s(&["wwe"], &[]) }));
     }
 

@@ -27,6 +27,8 @@ pub struct Surface {
     bitmap: Option<(HBITMAP, HGDIOBJ, *mut u8)>,
     w: i32,
     h: i32,
+    /// How much of the picture is shown; it can be larger than that.
+    size: SIZE,
     pub shown: bool,
 }
 
@@ -39,7 +41,7 @@ impl Surface {
         }
         unsafe {
             let hwnd = CreateWindowExW(ex, class, title, WS_POPUP, 0, 0, 0, 0, owner.unwrap_or_default(), None, instance(), None)?;
-            Ok(Self { hwnd, dc: CreateCompatibleDC(None), bitmap: None, w: 0, h: 0, shown: false })
+            Ok(Self { hwnd, dc: CreateCompatibleDC(None), bitmap: None, w: 0, h: 0, size: SIZE::default(), shown: false })
         }
     }
 
@@ -71,13 +73,37 @@ impl Surface {
             draw(&mut c);
         }
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        self.size = SIZE { cx: w, cy: h };
         unsafe {
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: x as i32, y: y as i32 }), Some(&SIZE { cx: w, cy: h }), self.dc,
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: x as i32, y: y as i32 }), Some(&self.size), self.dc,
                 Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
             if !self.shown {
                 self.shown = true;
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
+        }
+    }
+
+    /// Replaces a small part of what is shown, `w` pixels wide with its corner at `x`, `y`. The rest is not touched.
+    pub fn patch(&mut self, x: i32, y: i32, w: i32, pixels: &[u8]) {
+        let Some((_, _, bits)) = self.bitmap.filter(|_| self.shown) else { return };
+        let h = pixels.len() as i32 / 4 / w;
+        if x < 0 || y < 0 || x + w > self.size.cx || y + h > self.size.cy {
+            return;
+        }
+        let all = unsafe { std::slice::from_raw_parts_mut(bits, (self.w * self.size.cy * 4) as usize) };
+        for (i, row) in pixels.chunks(w as usize * 4).enumerate() {
+            let at = ((y + i as i32) * self.w + x) as usize * 4;
+            all[at..at + row.len()].copy_from_slice(row);
+        }
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (from, dirty) = (POINT::default(), RECT { left: x, top: y, right: x + w, bottom: y + h });
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &self.size, hdcSrc: self.dc, pptSrc: &from, pblend: &blend, dwFlags: ULW_ALPHA, prcDirty: &dirty,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = UpdateLayeredWindowIndirect(self.hwnd, &info);
         }
     }
 

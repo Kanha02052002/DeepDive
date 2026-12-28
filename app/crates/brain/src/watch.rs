@@ -29,12 +29,12 @@ pub enum Now {
     Unreadable(String),
 }
 
-const ENABLED: &[&str] = &["is enabled", "is available", "is active", "is ready", "is clickable", "becomes enabled", "becomes available", "gets enabled", "becomes active"];
+const ENABLED: &[&str] = &["is enabled", "is available", "is active", "is ready", "is clickable", "becomes enabled", "becomes available", "gets enabled", "becomes active", "to be enabled", "to be available", "to become available", "to become active"];
 const DISABLED: &[&str] = &["is disabled", "is greyed out", "is grayed out", "is unavailable", "is not enabled", "isn't enabled", "is not available", "is not active", "becomes disabled", "gets disabled"];
 const ON: &[&str] = &["is checked", "is ticked", "is on", "is selected", "is turned on", "is switched on"];
 const OFF: &[&str] = &["is unchecked", "is unticked", "is off", "is turned off", "is switched off", "is not checked", "is not ticked", "is not selected", "isn't checked", "is not on"];
-const GONE: &[&str] = &["disappears", "goes away", "is gone", "vanishes", "closes", "is closed", "is not visible", "isn't visible", "is not there", "isn't there", "is hidden", "has gone"];
-const SHOWS: &[&str] = &["appears", "shows up", "is visible", "is there", "is shown", "is showing", "exists", "is open", "opens", "pops up", "comes up", "is on screen"];
+const GONE: &[&str] = &["disappears", "goes away", "is gone", "vanishes", "closes", "is closed", "is not visible", "isn't visible", "is not there", "isn't there", "is hidden", "has gone", "to disappear", "to go away", "to close", "to vanish"];
+const SHOWS: &[&str] = &["appears", "shows up", "is visible", "is there", "is shown", "is showing", "exists", "is open", "opens", "pops up", "comes up", "is on screen", "to appear", "to show up", "to pop up", "to come up", "to be visible", "to be there", "to open"];
 const FINISHES: &[&str] = &[
     "has finished", "is finished", "finishes", "finished", "has completed", "is completed", "is complete", "completes", "completed", "complete", "is done", "are done", "gets done", "done",
     "is over", "ends", "has ended", "finish", "are finished", "have finished", "are complete",
@@ -67,7 +67,7 @@ pub fn parse(s: &str) -> Option<Cond> {
     }) {
         return Some(Cond::Says(name(left), unquote(right).into()));
     }
-    if tail(s, &["is ready", "is loaded", "has loaded", "loads", "finishes loading", "has finished loading", "is settled"])
+    if tail(s, &["is ready", "is loaded", "has loaded", "loads", "finishes loading", "has finished loading", "is settled", "to load", "to finish loading", "to be ready", "to settle"])
         .is_some_and(|(r, _)| ["page", "window", "app", "screen", "it", "program", "everything"].iter().any(|w| without_article(r).eq_ignore_ascii_case(w)))
     {
         return Some(Cond::Loaded);

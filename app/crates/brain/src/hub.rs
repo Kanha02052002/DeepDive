@@ -3,10 +3,10 @@
 use crate::choose::How;
 use crate::log::Log;
 use crate::memory::{Learned, Memory};
-use crate::steps::Step;
+use crate::steps::{Kind, Step};
 use crate::undo::Journal;
 use crate::Parts;
-use deepdive_types::{config::Config, Event, FoundFile, From, JobId, Mode, Search, State, WindowId};
+use deepdive_types::{config::Config, Event, FoundFile, From, JobId, Mode, Role, Search, State, WindowId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -55,6 +55,8 @@ pub struct Job {
     pub background: bool,
     stop: AtomicBool,
     why: Mutex<String>,
+    /// It has opened the last thing it was asked for and only waits to see it, so the person's hands cannot get in its way.
+    pub waits: AtomicBool,
 }
 
 impl Job {
@@ -119,6 +121,8 @@ pub struct Rejected {
 pub enum Waiting {
     /// One of these apps.
     App(Vec<String>),
+    /// One of the controls with these names, and the step that was meant for it.
+    Control(String, Vec<String>),
     /// The planning model wanted to know something: the whole task, and its question.
     Task(String, String),
 }
@@ -132,6 +136,17 @@ pub struct Talk {
     pub search: Option<(Search, String)>,
     pub waiting: Option<(Instant, Waiting)>,
     pub question: Option<String>,
+    pub last: Option<Last>,
+}
+
+/// The step that was done last, which "it", "again" and "the other one" are about.
+#[derive(Clone)]
+pub struct Last {
+    pub at: Instant,
+    pub raw: String,
+    pub kind: Kind,
+    /// The control that was used, and whether it was on afterwards.
+    pub control: Option<(Role, String, Option<bool>)>,
 }
 
 pub struct Shared {
@@ -188,7 +203,7 @@ impl Shared {
     }
 
     pub fn new_job(&self, background: bool) -> Arc<Job> {
-        let job = Arc::new(Job { id: JOBS.fetch_add(1, Ordering::Relaxed) + 1, background, stop: AtomicBool::new(false), why: Mutex::default() });
+        let job = Arc::new(Job { id: JOBS.fetch_add(1, Ordering::Relaxed) + 1, background, stop: AtomicBool::new(false), why: Mutex::default(), waits: AtomicBool::new(false) });
         lock(&self.inner).jobs.insert(job.id, (job.clone(), State::Ready));
         job
     }
@@ -356,6 +371,17 @@ impl Shared {
             q.yes.get_or_insert(yes);
         }
         self.bell.notify_all();
+    }
+
+    /// Is the person's own foreground work running, or about to?
+    pub fn busy(&self) -> bool {
+        lock(&self.inner).jobs.values().any(|j| !j.0.background && !j.0.stopped())
+    }
+
+    /// Is a question of the foreground job open?
+    pub fn asking(&self) -> bool {
+        let i = lock(&self.inner);
+        i.questions.values().any(|q| q.yes.is_none() && i.jobs.get(&q.job).is_some_and(|j| !j.0.background))
     }
 
     /// The person typed or said something while a question of the foreground job is open. Anything but "yes" means no, and

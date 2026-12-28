@@ -1,11 +1,11 @@
-//! The few calls of Microsoft's ONNX Runtime that one small speech model needs, through its C interface.
-//! Loaded only in the helper process, and only when the KittenTTS voices are used.
+//! The few calls of Microsoft's ONNX Runtime that the small speech models need, through its C interface.
+//! Loaded only in the helper process, and only when one of them is used.
 
 use std::{
-    ffi::{c_char, c_void, CStr, CString},
+    ffi::{c_char, c_void, CStr},
     os::windows::ffi::OsStrExt,
     path::Path,
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_core::{s, HSTRING};
@@ -22,6 +22,8 @@ mod at {
     pub const OPTIONS: usize = 10;
     pub const NO_ARENA: usize = 19;
     pub const THREADS: usize = 24;
+    pub const RUN_OPTIONS: usize = 39;
+    pub const TERMINATE: usize = 46;
     pub const TENSOR: usize = 49;
     pub const DATA: usize = 51;
     pub const TYPE: usize = 60;
@@ -30,17 +32,23 @@ mod at {
     pub const MEMORY: usize = 69;
     pub const FREE_STATUS: usize = 93;
     pub const FREE_VALUE: usize = 96;
+    pub const FREE_RUN_OPTIONS: usize = 97;
     pub const FREE_SHAPE: usize = 99;
     pub const SETTING: usize = 130;
 }
 const FLOAT: i32 = 1;
 const INT64: i32 = 7;
+const BOOL: i32 = 9;
 
 #[repr(C)]
 struct Base {
     api: unsafe extern "C" fn(u32) -> *const *const c_void,
     version: unsafe extern "C" fn() -> *const c_char,
 }
+
+// A session may be used from any thread, also at the same time.
+unsafe impl Send for Model {}
+unsafe impl Sync for Model {}
 
 pub struct Model {
     api: *const *const c_void,
@@ -94,22 +102,52 @@ impl Model {
     /// Tokens, one row of a voice and the speed; back come the samples and how many frames each token took.
     pub fn speak(&self, tokens: &mut [i64], style: &mut [f32], speed: f32) -> Result<(Vec<f32>, Vec<i64>), String> {
         let mut speed = [speed];
-        let ins = [
-            self.tensor(tokens.as_mut_ptr() as _, tokens.len() * 8, &[1, tokens.len() as i64], INT64)?,
-            self.tensor(style.as_mut_ptr() as _, style.len() * 4, &[1, style.len() as i64], FLOAT)?,
-            self.tensor(speed.as_mut_ptr() as _, 4, &[1], FLOAT)?,
-        ];
-        let names = ["input_ids", "style", "speed", "waveform", "durations"].map(|n| CString::new(n).unwrap());
-        let names: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
-        let mut outs: [P; 2] = [null_mut(); 2];
+        let (many, wide) = (tokens.len() as i64, style.len() as i64);
+        let (tokens, style, speed) = (self.whole(tokens, &[1, many])?, self.floats(style, &[1, wide])?, self.floats(&mut speed, &[1])?);
+        let out = self.run(&[(c"input_ids", &tokens), (c"style", &style), (c"speed", &speed)], &[c"waveform", c"durations"], None)?;
+        Ok((self.look(&out[0], FLOAT)?.to_vec(), self.look(&out[1], INT64)?.to_vec()))
+    }
+
+    /// Something that can end runs which are given it.
+    pub fn stop(&self) -> Result<Stop, String> {
+        let mut options = null_mut();
+        unsafe { check(self.api, call!(self.api, at::RUN_OPTIONS, (*mut P) -> P, &mut options))? };
+        Ok(Stop(options, self.api))
+    }
+
+    pub fn run(&self, ins: &[(&CStr, &Value)], outs: &[&CStr], stop: Option<&Stop>) -> Result<Vec<Value>, String> {
+        let names: Vec<*const c_char> = ins.iter().map(|i| i.0.as_ptr()).collect();
+        let given: Vec<P> = ins.iter().map(|i| i.1 .0).collect();
+        let wanted: Vec<*const c_char> = outs.iter().map(|o| o.as_ptr()).collect();
+        let mut got: Vec<P> = vec![null_mut(); outs.len()];
         unsafe {
-            let given = [ins[0].0, ins[1].0, ins[2].0];
-            let status = call!(self.api, at::RUN, (P, *const c_void, *const *const c_char, *const P, usize, *const *const c_char, usize, *mut P) -> P,
-                self.session, null(), names.as_ptr(), given.as_ptr(), 3, names[3..].as_ptr(), 2, outs.as_mut_ptr());
+            let status = call!(self.api, at::RUN, (P, P, *const *const c_char, *const P, usize, *const *const c_char, usize, *mut P) -> P,
+                self.session, stop.map_or(null_mut(), |s| s.0), names.as_ptr(), given.as_ptr(), given.len(), wanted.as_ptr(), wanted.len(), got.as_mut_ptr());
             check(self.api, status)?;
-            let (wave, frames) = (Value(outs[0], self.api), Value(outs[1], self.api));
-            Ok((self.read(&wave, FLOAT)?, self.read(&frames, INT64)?))
         }
+        Ok(got.into_iter().map(|v| Value(v, self.api)).collect())
+    }
+
+    // What these are given must outlive the value they make: it is used where it is.
+    pub fn floats(&self, data: &mut [f32], shape: &[i64]) -> Result<Value, String> {
+        let n = data.len();
+        self.floats_of(data, n, shape)
+    }
+    /// Only the first `n`, which may be none at all.
+    pub fn floats_of(&self, data: &mut [f32], n: usize, shape: &[i64]) -> Result<Value, String> {
+        assert!(n <= data.len() && shape.iter().product::<i64>() == n as i64);
+        self.tensor(data.as_mut_ptr() as _, n * 4, shape, FLOAT)
+    }
+    pub fn whole(&self, data: &mut [i64], shape: &[i64]) -> Result<Value, String> {
+        assert_eq!(shape.iter().product::<i64>(), data.len() as i64);
+        self.tensor(data.as_mut_ptr() as _, data.len() * 8, shape, INT64)
+    }
+    pub fn yes_or_no(&self, data: &mut [u8; 1]) -> Result<Value, String> {
+        self.tensor(data.as_mut_ptr() as _, 1, &[1], BOOL)
+    }
+    /// The numbers in an answer, without copying them.
+    pub fn view<'a>(&self, v: &'a Value) -> Result<&'a [f32], String> {
+        self.look(v, FLOAT)
     }
 
     /// `data` must outlive the tensor: it is used where it is.
@@ -121,22 +159,39 @@ impl Model {
         Ok(Value(out, self.api))
     }
 
-    unsafe fn read<T: Copy>(&self, v: &Value, kind: i32) -> Result<Vec<T>, String> {
-        let (mut shape, mut count, mut found, mut data) = (null_mut(), 0usize, 0i32, null_mut());
-        check(self.api, call!(self.api, at::SHAPE, (P, *mut P) -> P, v.0, &mut shape))?;
-        let r = check(self.api, call!(self.api, at::COUNT, (P, *mut usize) -> P, shape, &mut count))
-            .and_then(|_| check(self.api, call!(self.api, at::TYPE, (P, *mut i32) -> P, shape, &mut found)));
-        call!(self.api, at::FREE_SHAPE, (P) -> (), shape);
-        r?;
-        if found != kind {
-            return Err(format!("the voice model answers in a form DeepDive does not know ({found})"));
+    fn look<'a, T>(&self, v: &'a Value, kind: i32) -> Result<&'a [T], String> {
+        unsafe {
+            let (mut shape, mut count, mut found, mut data) = (null_mut(), 0usize, 0i32, null_mut());
+            check(self.api, call!(self.api, at::SHAPE, (P, *mut P) -> P, v.0, &mut shape))?;
+            let r = check(self.api, call!(self.api, at::COUNT, (P, *mut usize) -> P, shape, &mut count))
+                .and_then(|_| check(self.api, call!(self.api, at::TYPE, (P, *mut i32) -> P, shape, &mut found)));
+            call!(self.api, at::FREE_SHAPE, (P) -> (), shape);
+            r?;
+            if found != kind {
+                return Err(format!("a speech model answers in a form DeepDive does not know ({found})"));
+            }
+            check(self.api, call!(self.api, at::DATA, (P, *mut P) -> P, v.0, &mut data))?;
+            Ok(if count == 0 { &[] } else { std::slice::from_raw_parts(data as *const T, count) })
         }
-        check(self.api, call!(self.api, at::DATA, (P, *mut P) -> P, v.0, &mut data))?;
-        Ok(std::slice::from_raw_parts(data as *const T, count).to_vec())
     }
 }
 
-struct Value(P, *const *const c_void);
+/// Once told so, from any thread, the run in progress fails within milliseconds, and so does every later one.
+pub struct Stop(P, *const *const c_void);
+unsafe impl Send for Stop {}
+unsafe impl Sync for Stop {}
+impl Stop {
+    pub fn now(&self) {
+        let _ = unsafe { check(self.1, call!(self.1, at::TERMINATE, (P) -> P, self.0)) };
+    }
+}
+impl Drop for Stop {
+    fn drop(&mut self) {
+        unsafe { call!(self.1, at::FREE_RUN_OPTIONS, (P) -> (), self.0) };
+    }
+}
+
+pub struct Value(P, *const *const c_void);
 impl Drop for Value {
     fn drop(&mut self) {
         unsafe { call!(self.1, at::FREE_VALUE, (P) -> (), self.0) };

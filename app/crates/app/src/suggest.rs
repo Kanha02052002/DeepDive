@@ -68,7 +68,7 @@ pub fn suggest(typed: &str, wanted: &(dyn Fn() -> bool + Sync), found: &mut dyn 
     }
     let full = AtomicUsize::new(0);
     let stop = || !wanted() || full.load(Relaxed) >= FILES;
-    find_files(&Search { words: parts.clone(), kinds: vec![], folders_only: false, most: 400 }, LIMIT, &stop, &mut |f| {
+    find_files(&Search { words: parts.clone(), kinds: vec![], folders_only: false, most: 400, near: false }, LIMIT, &stop, &mut |f| {
         let name = f.path.rsplit('\\').next().unwrap_or("").to_string();
         if full.load(Relaxed) < FILES && wanted() && own(&f.path) && fits(&name, &parts) {
             full.fetch_add(1, Relaxed);
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn quick_requests_need_no_model() {
-        for (request, _, _) in deepdive_ui::pick::QUICK {
+        for (request, _) in deepdive_ui::pick::QUICK {
             let steps = deepdive_brain::reads_as(request);
             assert!(steps.len() == 1 && steps[0] != "press", "{request:?} is read as {steps:?}");
         }

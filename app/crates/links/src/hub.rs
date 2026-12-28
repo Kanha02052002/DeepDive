@@ -210,7 +210,7 @@ fn answer(asked: &Value, desk: &Desk, seat: &Seat, who: &mut Who, write: &impl F
             Ok(())
         }
         Command::Answer { .. } => Err("only the person can answer this, in DeepDive's own window".into()),
-        Command::File { .. } | Command::App { .. } | Command::Undo { .. } | Command::Listen { .. } | Command::TryVoice | Command::Reload | Command::Quit => Err("only the person can do this".into()),
+        Command::File { .. } | Command::App { .. } | Command::Undo { .. } | Command::Listen { .. } | Command::TryVoice | Command::TryName { .. } | Command::Reload | Command::Quit => Err("only the person can do this".into()),
     }
 }
 

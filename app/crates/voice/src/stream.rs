@@ -1,5 +1,6 @@
 //! Sound as Windows' speech engines want it: COM streams of 16 kHz, 16-bit, one-channel samples.
 
+use crate::ort::Stop;
 use std::{
     ffi::c_void,
     sync::{Arc, Condvar, Mutex},
@@ -44,20 +45,61 @@ pub struct Sound {
 
 #[derive(Default)]
 struct Inner {
+    /// It begins with DeepDive's name.
+    named: bool,
+    /// The microphone gave nothing at all, not even noise.
+    dead: bool,
     data: Vec<u8>,
+    /// How many slices were louder than the room.
+    spoken: usize,
+    /// Ends the words that are being made while the person talks.
+    stop: Option<Arc<Stop>>,
     released: Option<Instant>,
     ended: bool,
 }
 
 impl Sound {
-    pub fn add(&self, bytes: &[u8]) {
-        self.inner.lock().unwrap().data.extend_from_slice(bytes);
+    pub fn add(&self, slice: &[u8], loud: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.data.extend_from_slice(slice);
+        inner.spoken += loud as usize;
+        drop(inner);
         self.more.notify_all();
     }
     /// The person let go of the talk key.
     pub fn release(&self) {
-        self.inner.lock().unwrap().released.get_or_insert_with(Instant::now);
+        let mut inner = self.inner.lock().unwrap();
+        inner.released.get_or_insert_with(Instant::now);
+        if let Some(s) = inner.stop.take() {
+            s.now();
+        }
+        drop(inner);
         self.more.notify_all();
+    }
+    pub fn stop_at_release(&self, stop: Arc<Stop>) {
+        self.inner.lock().unwrap().stop = Some(stop);
+    }
+    /// Waits until this much was spoken and that time has come. Gives the sound since `from` and how much was spoken by
+    /// then, or nothing once the person has let go.
+    pub fn more_speech(&self, from: usize, spoken: usize, not_before: Instant) -> Option<(Vec<u8>, usize)> {
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            if inner.released.is_some() || inner.ended {
+                return None;
+            }
+            if inner.spoken >= spoken && Instant::now() >= not_before {
+                return Some((inner.data[from..].to_vec(), inner.spoken));
+            }
+            // Each slice of sound wakes this, 20 times a second.
+            inner = self.more.wait(inner).unwrap();
+        }
+    }
+    /// Does this only while the person has not let go, and lets nobody let go meanwhile.
+    pub fn while_held(&self, what: impl FnOnce()) {
+        let inner = self.inner.lock().unwrap();
+        if inner.released.is_none() {
+            what();
+        }
     }
     pub fn released(&self) -> Option<Instant> {
         self.inner.lock().unwrap().released
@@ -72,6 +114,23 @@ impl Sound {
     }
     pub fn ended(&self) -> bool {
         self.inner.lock().unwrap().ended
+    }
+    /// Everything there is, once the person has let go and the recording is over.
+    pub fn whole(&self) -> Vec<u8> {
+        let mut inner = self.more.wait_while(self.inner.lock().unwrap(), |i| !i.ended || i.released.is_none()).unwrap();
+        std::mem::take(&mut inner.data)
+    }
+    pub fn set_named(&self) {
+        self.inner.lock().unwrap().named = true;
+    }
+    pub fn named(&self) -> bool {
+        self.inner.lock().unwrap().named
+    }
+    pub fn set_dead(&self) {
+        self.inner.lock().unwrap().dead = true;
+    }
+    pub fn dead(&self) -> bool {
+        self.inner.lock().unwrap().dead
     }
     fn wake(&self) {
         drop(self.inner.lock().unwrap());

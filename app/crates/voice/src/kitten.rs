@@ -26,6 +26,11 @@ pub fn folder() -> Option<PathBuf> {
 }
 const MODEL: &str = "kitten_tts_2_nano_en.onnx";
 
+/// Microsoft's ONNX Runtime, which the models in the folders beside each other share.
+pub fn runtime(near: &Path) -> Option<PathBuf> {
+    [near.to_path_buf(), near.parent()?.join("kitten-nano")].into_iter().map(|d| d.join("onnxruntime.dll")).find(|f| f.is_file())
+}
+
 /// Who speaks, and how fast, when `who` was chosen in the settings.
 pub fn cast(who: &str, tone: Tone) -> (&'static str, f32) {
     let fixed = [("grace", 1.0), ("serena", 1.0), ("iris", 1.0), ("eleanor", 1.0), ("martha", 1.05), ("edith", 1.0)];

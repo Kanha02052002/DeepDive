@@ -5,10 +5,12 @@ use crate::paint::Mask;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use windows::{core::PCWSTR, Win32::Foundation::*, Win32::Graphics::Gdi::*};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Font {
     pub px: i32,
     pub bold: bool,
+    /// All characters equally wide, for counts and short labels.
+    pub mono: bool,
 }
 
 struct Made {
@@ -98,6 +100,7 @@ impl Text {
 
     fn make(font: Font, face: Face) -> HFONT {
         let name = match face {
+            Face::Usual if font.mono => mono(),
             Face::Usual if font.bold => "Segoe UI Variable Text Semibold",
             Face::Usual => "Segoe UI Variable Text",
             Face::Chinese => "Microsoft YaHei UI",
@@ -245,6 +248,23 @@ impl Text {
     }
 }
 
+/// The font for counts and short labels. Not every Windows has the first one.
+fn mono() -> &'static str {
+    static NAME: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| unsafe {
+        let name: Vec<u16> = "Cascadia Mono\0".encode_utf16().collect();
+        let dc = CreateCompatibleDC(None);
+        let font = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, 0, 0, PCWSTR(name.as_ptr()));
+        let old = SelectObject(dc, font);
+        let mut got = [0u16; 32];
+        GetTextFaceW(dc, Some(&mut got));
+        SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        let _ = DeleteDC(dc);
+        if got.starts_with(&name) { "Cascadia Mono" } else { "Consolas" }
+    })
+}
+
 /// The largest cut at or before `n` that does not split a surrogate pair.
 fn whole(s: &[u16], n: usize) -> usize {
     if n > 0 && n < s.len() && (0xDC00..0xE000).contains(&s[n]) { n - 1 } else { n }
@@ -272,7 +292,7 @@ pub fn bitmap(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const F: Font = Font { px: 14, bold: false };
+    const F: Font = Font { px: 14, bold: false, mono: false };
 
     #[test]
     fn wrapping_loses_nothing_and_fits() {

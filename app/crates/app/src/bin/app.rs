@@ -23,6 +23,7 @@ fn main() {
         Ok(c) => (c, None),
         Err(e) => (Config::default(), Some(e.to_string())),
     };
+    deepdive::diary::begin("DeepDive", &config);
     let engine = Arc::new(OnceLock::<Engine>::new());
     let to_engine = engine.clone();
     let ui = Ui::new(&config, Arc::new(move |c: Command| {
@@ -46,6 +47,9 @@ fn main() {
             deepdive_brain::history(n).iter().map(|r| Past { when: ago(r.at), request: in_words(r), result: r.result.clone() }).collect()
         }),
         has_kitten: Box::new(|()| deepdive_voice::has_kitten()),
+        languages: Box::new(|()| deepdive_voice::languages()),
+        can_wake: deepdive_voice::can_wake(),
+        name_advice: Box::new(deepdive_voice::name_advice),
         suggest: Box::new(deepdive::suggest::suggest),
         ..Default::default()
     });
@@ -70,4 +74,5 @@ fn main() {
     ui.run();
     drop(doors);
     started.close();
+    deepdive_types::trace::log("app", "closed");
 }

@@ -1,6 +1,7 @@
 //! The icon near the clock and its menu, which is also the island's right-click menu.
 
 use crate::logo;
+use crate::mark::Kind;
 use crate::shell::WM_TRAY;
 use crate::story::View;
 use crate::text::bitmap;
@@ -17,6 +18,7 @@ struct Face {
     dot: bool,
     mode: Mode,
     behind: usize,
+    kind: Kind,
 }
 
 pub struct Tray {
@@ -76,14 +78,14 @@ impl Tray {
         }
     }
 
-    pub fn show(&mut self, mode: Mode, view: View, behind: usize) {
-        let face = Face { dot: matches!(view, View::Asking(_)), mode, behind };
+    pub fn show(&mut self, mode: Mode, view: View, behind: usize, kind: Kind) {
+        let face = Face { dot: matches!(view, View::Asking(_)), mode, behind, kind };
         if self.face == Some(face) {
             return;
         }
         let was = self.face.replace(face);
-        if was.is_none_or(|w| w.dot != face.dot) {
-            let old = std::mem::replace(&mut self.icon, make_icon(self.size, &logo::icon(self.size, face.dot)));
+        if was.is_none_or(|w| (w.dot, w.kind) != (face.dot, kind)) {
+            let old = std::mem::replace(&mut self.icon, make_icon(self.size, &logo::icon_of(kind, self.size, face.dot)));
             self.tell(was.is_none());
             unsafe {
                 let _ = DestroyIcon(old);

@@ -1,6 +1,7 @@
 //! What the parts of DeepDive say to each other. Every module builds on this file and none of them owns it.
 
 pub mod config;
+pub mod trace;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -221,6 +222,35 @@ pub struct Search {
     pub kinds: Vec<String>,
     pub folders_only: bool,
     pub most: usize,
+    /// Names that are spelled a little differently count too.
+    pub near: bool,
+}
+
+/// How many letters differ between `word` and the part of `name` that is most like it, when they are few enough for a slip
+/// of the finger or the ear. Short words have to be there as they are. Both in lower case.
+pub fn near(word: &str, name: &str) -> Option<usize> {
+    if name.contains(word) {
+        return Some(0);
+    }
+    let w: Vec<char> = word.chars().collect();
+    let most = match w.len() {
+        0..=3 => return None,
+        4..=7 => 1,
+        8..=12 => 2,
+        _ => 3,
+    };
+    // The match may begin and end anywhere in the name.
+    let mut row: Vec<usize> = (0..=w.len()).collect();
+    let mut best = w.len();
+    for c in name.chars() {
+        let mut last = row[0];
+        for i in 1..=w.len() {
+            let here = (last + (w[i - 1] != c) as usize).min(row[i] + 1).min(row[i - 1] + 1);
+            last = std::mem::replace(&mut row[i], here);
+        }
+        best = best.min(row[w.len()]);
+    }
+    (best <= most).then_some(best)
 }
 
 /// A file or folder that was found.
@@ -435,6 +465,11 @@ pub enum Event {
     State { state: State },
     Following { window: Option<Window> },
     Heard { text: String, confidence: f32 },
+    /// What was understood so far while the person is still talking. It may change with every word; `Heard` is what counts.
+    Hearing { text: String },
+    /// The person tries out the name: what was heard this time, and whether it would wake DeepDive. With nothing heard the
+    /// text is empty and the trying is over.
+    NameHeard { text: String, ok: bool },
     /// The person said the name. The island answers with `Command::Listen`, as if the microphone had been pressed.
     Woken,
     /// Microphone loudness from 0 to 1, for the listening animation.
@@ -506,8 +541,24 @@ pub enum Command {
     Listen { on: bool },
     /// Reads something aloud with the voice chosen in the settings, also when answers are not read aloud.
     TryVoice,
+    /// Listens for this name for a while and reports each try with `Event::NameHeard`; `None` stops. Nothing is woken by it.
+    TryName { name: Option<String> },
     Reload,
     Quit,
+}
+
+#[cfg(test)]
+mod near_tests {
+    #[test]
+    fn slips_but_not_other_words() {
+        use super::near;
+        assert_eq!(near("cypberpunk", "cyberpunk 2077"), Some(1));
+        assert_eq!(near("cyberpunk", "cyberpunk2077"), Some(0));
+        assert_eq!(near("resme", "my resume.pdf"), Some(1));
+        for (w, n) in [("wwe", "web"), ("taxes", "photos"), ("invoice", "voices of 2020"), ("cypberpunk", "steampunk"), ("", "x")] {
+            assert!(w.is_empty() || near(w, n).is_none(), "{w} {n}");
+        }
+    }
 }
 
 #[cfg(test)]

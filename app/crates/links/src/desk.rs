@@ -93,7 +93,7 @@ pub(crate) fn job(e: &Event) -> Option<JobId> {
         | Event::Ask { job, .. }
         | Event::Reply { job, .. }
         | Event::Finished { job, .. } => Some(*job),
-        Event::State { .. } | Event::Following { .. } | Event::Heard { .. } | Event::Woken | Event::Loudness { .. } => None,
+        Event::State { .. } | Event::Following { .. } | Event::Heard { .. } | Event::Hearing { .. } | Event::NameHeard { .. } | Event::Woken | Event::Loudness { .. } => None,
     }
 }
 
@@ -112,7 +112,7 @@ impl Desk {
 
     fn post(&self, event: &Event) {
         // What the person says and which window they are in is nobody else's business.
-        if matches!(event, Event::Following { .. } | Event::Heard { .. } | Event::Woken | Event::Loudness { .. }) {
+        if matches!(event, Event::Following { .. } | Event::Heard { .. } | Event::Hearing { .. } | Event::NameHeard { .. } | Event::Woken | Event::Loudness { .. }) {
             return;
         }
         let mut stop = None;

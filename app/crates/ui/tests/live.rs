@@ -162,6 +162,10 @@ fn tap(at: HWND, k: VIRTUAL_KEY) {
     keys(at, &[(k.0, true), (k.0, false)], false, 0);
 }
 
+fn with_control(at: HWND, k: u16) {
+    keys(at, &[(VK_CONTROL.0, true), (k, true), (k, false), (VK_CONTROL.0, false)], false, 0);
+}
+
 fn write(at: HWND, s: &str) {
     let all: Vec<_> = s.encode_utf16().flat_map(|c| [(c, true), (c, false)]).collect();
     keys(at, &all, true, 0);
@@ -415,7 +419,10 @@ fn person() {
     let host = front();
     assert!(style(host).contains(WS_EX_TOOLWINDOW), "the box would be in Alt+Tab");
     wait(250);
-    write(host, "open the caf\u{e9} list");
+    // Ctrl+Backspace takes a word away and Ctrl+A chooses all, instead of writing squares.
+    write(host, "open the caf\u{e9} lisst");
+    with_control(host, VK_BACK.0);
+    write(host, "list");
     wait(80);
     tap(host, VK_RETURN);
     let s = said.next("the request");
@@ -506,6 +513,26 @@ fn person() {
     let shown = unsafe { field.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }.map(|v| v.to_string()).unwrap_or_default();
     assert!(!shown.contains("made-up"), "the key can be read back");
     assert!(!load().contains("openai"), "nothing may be saved before it was tested");
+    // A name longer than its box makes the box taller, while it is being typed, so that all of it can be read.
+    const LONG: &str = "nvidia/nemotron-3.5-super-vl-120b-instruct-and-then-some-more-so-that-it-cannot-fit-in-one-line-of-the-box:free";
+    let model = || eyes.all(set).into_iter().find(|e| e.0 == "Model" && e.1 == UIA_EditControlTypeId.0).expect("the model field has a name").2;
+    let tall = || unsafe { model().CurrentBoundingRectangle() }.map(|r| r.bottom - r.top).unwrap();
+    let one = tall();
+    unsafe { model().SetFocus().unwrap() };
+    wait(100);
+    write(set, LONG);
+    until("the box grows with a long name", || tall() >= one * 2);
+    let value = || unsafe { model().GetCurrentPropertyValue(UIA_ValueValuePropertyId) }.map(|v| v.to_string()).unwrap();
+    assert_eq!(value(), LONG);
+    // From the first line to the last, all of them fit.
+    let h = unsafe { model().CurrentNativeWindowHandle() }.unwrap();
+    let ask = |m| unsafe { SendMessageW(h, m, WPARAM(0), LPARAM(0)) }.0 as i32;
+    let (first, lines) = (ask(windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE), ask(windows::Win32::UI::Controls::EM_GETLINECOUNT));
+    assert!(first == 0 && lines >= 2 && tall() >= lines * one, "part of the name is out of sight: from line {first}, {lines} lines, {} px", tall());
+    println!("a long name is shown whole, {one} px became {} px", tall());
+    with_control(set, 0x41);
+    tap(set, VK_BACK);
+    until("the box shrinks again", || tall() == one);
     eyes.press(set, "gpt-mini");
     assert_eq!(said.next("the key"), "key deepdive/openai true");
     eyes.press(set, "Test and add");

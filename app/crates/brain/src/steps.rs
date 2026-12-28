@@ -16,7 +16,7 @@ const VERBS: &[&str] = &[
 /// These start a new step after "and", but do not by themselves say that what follows is one step.
 const ALSO: &[&str] = &[
     "google", "visit", "navigate", "browse", "look up", "look for", "find", "play", "pause", "mute", "unmute", "minimize", "minimise", "maximize", "maximise", "take me to", "take a screenshot",
-    "set the volume", "set volume", "increase", "decrease", "lock",
+    "set the volume", "set volume", "increase", "decrease", "lock", "replace the text", "replace the contents",
 ];
 const POLITE: &[&str] = &["please", "can you", "could you", "now", "first", "finally"];
 
@@ -148,13 +148,14 @@ impl Step {
 }
 
 /// Where each quoted part begins and ends. An apostrophe inside a word is not a quotation mark.
-fn quoted(s: &str) -> Vec<(usize, usize)> {
+pub fn quoted(s: &str) -> Vec<(usize, usize)> {
     let (mut out, mut from) = (Vec::new(), 0);
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     while let Some((at, c)) = s[from..].char_indices().find(|(_, c)| matches!(c, '"' | '\u{201C}' | '\'')).map(|(i, c)| (from + i, c)) {
         let inner = at + c.len_utf8();
         let close = if c == '\u{201C}' { '\u{201D}' } else { c };
-        let end = s[inner..].find(close).map(|i| inner + i + close.len_utf8());
+        // In 'don't stop' the first one is an apostrophe.
+        let end = s[inner..].match_indices(close).map(|(i, _)| inner + i + close.len_utf8()).find(|end| c != '\'' || !word(s[*end..].chars().next()));
         from = inner;
         if let Some(end) = end {
             if c != '\'' || !word(s[..at].chars().next_back()) && !word(s[end..].chars().next()) {
@@ -178,7 +179,7 @@ pub fn unquote(s: &str) -> &str {
     }
 }
 
-fn starts_step(s: &str) -> bool {
+pub fn starts_step(s: &str) -> bool {
     lead(s, VERBS).is_some() || lead(s, ALSO).is_some()
 }
 
@@ -194,51 +195,26 @@ pub fn polite(raw: &str) -> &str {
     s
 }
 
-/// How long the connecting words at the start of `s` are, if there are any.
-fn joint(s: &str) -> Option<usize> {
-    if s.starts_with([';', '\n']) {
-        return Some(1);
-    }
-    let after = s.strip_prefix(',').unwrap_or(s);
-    let gap = after.trim_start();
-    if gap.len() < after.len() {
-        let and = lead(gap, &["and"]).map(|(_, r)| r);
-        if let Some((_, rest)) = lead(and.unwrap_or(gap), &["then"]) {
-            if !rest.is_empty() {
-                return Some(s.len() - rest.len());
-            }
-        }
-        if let Some(rest) = and.filter(|r| starts_step(r)) {
-            return Some(s.len() - rest.len());
-        }
-    }
-    (after.len() < s.len() && starts_step(gap)).then(|| s.len() - gap.len())
-}
-
-/// Splits into steps; text inside quotes is never split.
+/// Splits into steps; text inside quotes is never split. Empty when all of it was taken back again.
 pub fn split(request: &str) -> Vec<String> {
-    let quotes = quoted(request);
-    let (mut out, mut start, mut at) = (Vec::new(), 0, 0);
-    while at < request.len() {
-        if let Some(q) = quotes.iter().find(|q| q.0 == at) {
-            at = q.1;
-        } else if let Some(n) = joint(&request[at..]) {
-            out.push(&request[start..at]);
-            at += n;
-            start = at;
-        } else {
-            at += request[at..].chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    out.push(&request[start..]);
-    out.iter().map(|p| p.trim_matches(|c: char| c == ',' || c.is_whitespace()).to_string()).filter(|p| !p.is_empty()).collect()
+    crate::sense::settle(request).unwrap_or_default()
 }
 
 /// "Ctrl + Shift + S" to "ctrl+shift+s"; `None` when it is not the name of a key.
 pub fn key_name(name: &str) -> Option<String> {
     let name = name.trim().to_lowercase();
     let name = tail(&name, &["key"]).map_or(name.as_str(), |(r, _)| r);
-    let parts: Vec<&str> = name.split('+').map(str::trim).collect();
+    // "Control s" is what people say, and what they type when they write it as they say it.
+    let spoken = lead(name, &["ctrl", "control", "alt", "shift"]).is_some();
+    let parts: Vec<&str> = if spoken { name.split(['+', ' ']).filter(|p| !p.is_empty()).collect() } else { name.split('+').map(str::trim).collect() };
+    let joined;
+    let parts = match parts[..] {
+        [ref mods @ .., "page", way @ ("up" | "down")] => {
+            joined = format!("page {way}");
+            mods.iter().copied().chain([joined.as_str()]).collect()
+        }
+        _ => parts,
+    };
     let (key, mods) = parts.split_last()?;
     let mut has = [false; 3];
     for m in mods {
@@ -276,12 +252,21 @@ fn drop<'a>(s: &'a str, options: &[&'static str]) -> &'a str {
     lead(s, options).map_or(s, |(_, r)| r)
 }
 
-fn number(word: &str) -> Option<u32> {
-    let names = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
-    let w = word.to_ascii_lowercase();
+/// "7", "seven", "thirty five".
+pub fn number(word: &str) -> Option<u32> {
+    const NAMES: &[&str] = &[
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+    ];
+    const TENS: &[&str] = &["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    let w = word.trim().to_ascii_lowercase().replace('-', " ");
+    let ten = |w: &str| TENS.iter().position(|n| *n == w).map(|n| n as u32 * 10 + 20);
     match w.as_str() {
         "a" | "an" => Some(1),
-        _ => names.iter().position(|n| *n == w).map(|n| n as u32).or_else(|| w.parse().ok()),
+        "hundred" | "a hundred" | "one hundred" => Some(100),
+        _ => NAMES.iter().position(|n| *n == w).map(|n| n as u32).or_else(|| ten(&w)).or_else(|| w.parse().ok()).or_else(|| {
+            let (tens, one) = w.split_once(' ')?;
+            Some(ten(tens)? + NAMES[1..10].iter().position(|n| *n == one)? as u32 + 1)
+        }),
     }
 }
 
@@ -301,8 +286,11 @@ pub fn seconds(s: &str) -> Option<f32> {
 
 /// "undo that", "undo the last three things".
 fn undo(s: &str) -> Option<u32> {
+    if ["put it back", "put that back", "take that back", "take it back", "change it back", "change that back", "revert that", "revert it"].iter().any(|w| s.eq_ignore_ascii_case(w)) {
+        return Some(1);
+    }
     let rest = drop(lead(s, &["undo"])?.1, &["the", "my", "your"]);
-    if rest.is_empty() || ["that", "it", "this", "last thing", "last step", "last action", "last change", "last one"].iter().any(|w| rest.eq_ignore_ascii_case(w)) {
+    if rest.is_empty() || ["that", "it", "this", "last thing", "last step", "last action", "last change", "last one", "typing", "what you did", "what you just did"].iter().any(|w| rest.eq_ignore_ascii_case(w)) {
         return Some(1);
     }
     let (rest, _) = tail(drop(rest, &["last"]), &["things", "steps", "actions", "changes", "thing", "step"])?;
@@ -325,6 +313,9 @@ fn instant(s: &str, raw: &str) -> Option<Step> {
     }
     if is(&["zoom out"]) {
         return keys("ctrl+minus", false);
+    }
+    if is(&["select all", "select everything", "select all of it", "select all the text"]) {
+        return keys("ctrl+a", false);
     }
     if is(&["go back"]) {
         return keys("alt+left", true);
@@ -395,6 +386,16 @@ pub fn runs_aside(s: &str) -> bool {
     lead(s, &["tell me when", "tell me once", "let me know when", "let me know once", "notify me when"]).is_some()
 }
 
+/// "Replace the text in Name with hi".
+fn replacing(s: &str, raw: &str) -> Option<Step> {
+    let (_, rest) = lead(s, &["replace", "change"])?;
+    let (_, rest) = lead(drop(rest, &["the"]), &["text", "contents", "content"])?;
+    let rest = drop(drop(rest, &["in", "of"]), &["the"]);
+    let place = quoted(rest).first().filter(|q| q.0 == 0).map_or(0, |q| q.1);
+    let (at, len) = [" with ", " to "].iter().filter_map(|w| rest[place..].find(w).map(|i| (place + i, w.len()))).min()?;
+    Some(Step { target: unquote(&rest[..at]).into(), text: unquote(&rest[at + len..]).into(), replace: true, ..Step::new(Kind::Type, raw) }).filter(|s| !s.text.is_empty())
+}
+
 pub fn parse(raw: &str) -> Step {
     let mut s = polite(raw);
     if let Some(step) = instant(s, raw).or_else(|| watching(s, raw)).or_else(|| everyday::parse(s, raw)).or_else(|| know::parse(s, raw)).or_else(|| web::parse(s)) {
@@ -409,14 +410,21 @@ pub fn parse(raw: &str) -> Step {
             return Step { target: unquote(name).into(), ..of(Kind::Open) };
         }
     }
-    if let Some((way, rest)) = lead(s, &["scroll"]).and_then(|(_, r)| lead(r, &["up", "down"])) {
-        let n = rest.split_whitespace().next().and_then(|w| w.parse::<i32>().ok()).unwrap_or(3).clamp(1, 30);
+    if let Some((way, rest)) = lead(s, &["scroll"]).and_then(|(_, r)| lead(drop(r, &["back"]), &["up", "down"])) {
+        let n = rest.split_whitespace().next().and_then(number).map_or(3, |n| n.clamp(1, 30) as i32);
         return Step { notches: if way == "down" { n } else { -n }, ..of(Kind::Scroll) };
     }
     if let Some((_, rest)) = lead(s, &["press", "hit"]) {
         if let Some(keys) = key_name(rest) {
             return Step::of_keys(raw, tail(rest, &["key"]).map_or(rest, |(r, _)| r), &keys);
         }
+    }
+    // "Ctrl+S" by itself can only be a shortcut.
+    if let Some(keys) = key_name(s).filter(|k| k.contains('+')) {
+        return Step::of_keys(raw, s, &keys);
+    }
+    if let Some(step) = replacing(s, raw) {
+        return step;
     }
     if let Some((_, rest)) = lead(s, &["search"]).filter(|(_, r)| !r.is_empty()) {
         return Step { target: "search".into(), text: unquote(drop(rest, &["for"])).into(), search: true, ..of(Kind::Type) };

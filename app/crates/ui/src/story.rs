@@ -1,7 +1,6 @@
 //! What the island is showing and why. Events and the person's choices go in, effects come out; no Windows calls, so every
 //! rule here is tested without a screen.
 
-use crate::icons::Icon;
 use crate::pick::{self, Hit};
 use crate::text::clean;
 use deepdive_types::*;
@@ -55,7 +54,6 @@ pub struct Job {
 /// One line of a list to pick from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    pub icon: Icon,
     pub name: String,
     pub place: String,
     /// What Enter does with it.
@@ -90,7 +88,11 @@ pub enum View {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Open,
+    /// The same with this job's request in the box, to be put right.
+    Again(JobId),
     Close,
+    /// The list with the modes and everything else, under the text box.
+    Menu,
     Mode(Mode),
     /// Whether the next request runs in the background.
     Behind,
@@ -143,11 +145,20 @@ pub struct Story {
     pub behind: bool,
     pub ear: Ear,
     pub level: f32,
+    /// What was understood so far, while the person is still talking.
+    pub hearing: String,
+    /// How many letters of it, from the start, have stayed the same since the last time.
+    pub sure: usize,
+    /// The longest it has been, so that a correction does not make the island jump.
+    pub longest: String,
+    /// Start at once with what was heard, also when it is not sure.
+    pub send: bool,
     /// Nothing is held down, so silence ends the request.
     pub free: bool,
     quiet: Quiet,
     dropped: bool,
     pub list_open: bool,
+    pub menu: bool,
     sent: Vec<(String, Mode, Option<Act>)>,
     /// What the first line did before something found took its place, and when that was.
     before: Option<(Act, u64)>,
@@ -324,10 +335,27 @@ impl Story {
         self.look(now);
     }
 
+    /// What was understood so far. The words it begins with that have not changed count as settled.
+    fn hear_words(&mut self, text: String) {
+        let same = self.hearing.split_whitespace().zip(text.split_whitespace()).take_while(|(a, b)| a == b);
+        self.sure = same.map(|(a, _)| a.chars().count()).sum();
+        if text.chars().count() > self.longest.chars().count() {
+            self.longest.clone_from(&text);
+        }
+        self.hearing = text;
+    }
+
+    fn forget_words(&mut self) {
+        self.sure = 0;
+        self.hearing.clear();
+        self.longest.clear();
+    }
+
     /// The text box has changed. Enter takes the first line unless another is chosen; with nothing typed, it takes none.
     pub fn type_in(&mut self, text: &str) {
         if self.typed != text {
             self.typed = clean(text).replace('\n', " ");
+            self.menu = false;
             self.pick = (!self.typed.trim().is_empty()).then_some(0);
             self.before = None;
         }
@@ -438,21 +466,29 @@ impl Story {
             Event::Loudness { level } => {
                 self.hear(level);
             }
+            Event::Hearing { text } => {
+                if self.ear != Ear::Off && !self.dropped {
+                    self.hear_words(clean(&text).trim().to_string());
+                }
+            }
+            // The settings window shows this one.
+            Event::NameHeard { .. } => {}
             Event::Heard { text, confidence } => {
                 self.ear = Ear::Off;
                 self.level = 0.0;
+                self.forget_words();
                 let text = clean(&text).trim().to_string();
                 if std::mem::take(&mut self.dropped) {
                     // Cancelled: whatever was said is forgotten, without complaint.
                 } else if text.is_empty() {
                     let e = self.entry(0);
                     e.problem = "I did not catch that. Please say it again".into();
-                } else if confidence >= SURE_ENOUGH {
+                } else if confidence >= SURE_ENOUGH || self.send {
                     out = self.run(text);
                 } else {
                     self.close_box();
                     self.typing = true;
-                    self.hint = "I am not sure I heard that right. Fix it if needed, then press Enter".into();
+                    self.hint = "Fix it if needed, then press Enter".into();
                     out.push(Effect::Fill(text));
                 }
             }
@@ -551,7 +587,7 @@ impl Story {
     }
 
     fn close_box(&mut self) {
-        (self.typing, self.behind) = (false, false);
+        (self.typing, self.behind, self.menu) = (false, false, false);
         self.hint.clear();
         self.typed.clear();
         self.hits.clear();
@@ -602,7 +638,14 @@ impl Story {
                 self.typing = true;
                 self.list_open = false;
             }
+            Act::Again(id) => {
+                let request = self.job(id).map(|j| j.request.clone()).unwrap_or_default();
+                out = self.act(Act::Open, now);
+                out.push(Effect::Fill(request));
+            }
+            Act::Menu => self.menu = self.typing && !self.menu,
             Act::Close => match self.view() {
+                View::Typing if self.menu => self.menu = false,
                 View::Typing => self.close_box(),
                 View::Jobs => self.list_open = false,
                 // What ended before it had its turn. Only work done in the background may not have been seen yet.
@@ -610,7 +653,7 @@ impl Story {
                 View::Reply(id) if !self.busy() => self.jobs.retain(|j| j.id != id && (j.active() || j.behind)),
                 _ => {}
             },
-            Act::Mode(m) => self.mode = m,
+            Act::Mode(m) => (self.mode, self.menu) = (m, false),
             Act::Behind => self.behind = !self.behind,
             Act::Run(text) => {
                 let text = clean(&text).trim().to_string();
@@ -642,10 +685,16 @@ impl Story {
             }
             Act::Stop(job) => {
                 self.dropped = self.ear != Ear::Off && job.is_none();
+                if self.dropped {
+                    self.forget_words();
+                }
                 self.sent.clear();
                 out.push(Effect::Send(Command::Stop { job }));
             }
             Act::Undo(count) => {
+                if self.menu {
+                    self.close_box(); // what comes of it shows where the box was
+                }
                 for j in &mut self.jobs {
                     if let Some(e) = &mut j.ended {
                         e.can_undo = 0; // pressing twice must not undo twice
@@ -653,11 +702,15 @@ impl Story {
                 }
                 out.push(Effect::Send(Command::Undo { count }));
             }
-            Act::Jobs => self.list_open = !self.list_open,
+            Act::Jobs => {
+                self.close_box();
+                self.list_open = !self.list_open;
+            }
             Act::Speak | Act::Talk(true) => {
                 self.free = a == Act::Speak;
                 self.quiet = Quiet::default();
                 self.close_box();
+                self.forget_words();
                 (self.dropped, self.list_open) = (false, false);
                 self.ear = Ear::On;
                 self.level = 0.0;
@@ -669,7 +722,10 @@ impl Story {
                 }
                 out.push(Effect::Send(Command::Listen { on: false }));
             }
-            Act::Settings => out.push(Effect::Settings),
+            Act::Settings => {
+                self.menu = false;
+                out.push(Effect::Settings);
+            }
             Act::Quit => out.push(Effect::Send(Command::Quit)),
             Act::Set(_) => {}
         }
@@ -1003,5 +1059,86 @@ mod tests {
         }
         m.act(Act::Close, 0);
         assert_eq!(m.view(), View::Done(2));
+    }
+
+    #[test]
+    fn words_settle_while_they_are_heard() {
+        let mut m = m();
+        let hear = |m: &mut Story, t: &str| m.apply(Event::Hearing { text: t.into() }, 0);
+        hear(&mut m, "too early");
+        assert_eq!(m.hearing, "", "nobody is speaking");
+        m.act(Act::Speak, 0);
+        hear(&mut m, " open the note");
+        assert_eq!((m.hearing.as_str(), m.sure), ("open the note", 0));
+        hear(&mut m, "open the Notepad and");
+        assert_eq!(m.sure, "openthe".len());
+        hear(&mut m, "open the Notepad");
+        assert_eq!((m.sure, m.longest.as_str()), ("opentheNotepad".len(), "open the Notepad and"));
+        // They stay in view until the result is there, and never show up in the next request.
+        m.act(Act::Talk(false), 0);
+        assert_eq!((m.ear, m.view(), m.hearing.as_str()), (Ear::Working, View::Listening, "open the Notepad"));
+        m.apply(Event::Heard { text: "open Notepad".into(), confidence: 0.9 }, 0);
+        assert!(m.hearing.is_empty() && m.longest.is_empty() && m.sure == 0);
+        m.act(Act::Speak, 0);
+        hear(&mut m, "delete");
+        m.act(Act::Stop(None), 0);
+        hear(&mut m, "delete everything");
+        assert!(m.hearing.is_empty(), "cancelled");
+        m.act(Act::Speak, 0);
+        assert!(m.hearing.is_empty());
+    }
+
+    #[test]
+    fn from_the_name_to_the_action_without_a_hand() {
+        for send in [true, false] {
+            let mut m = Story { send, ..m() };
+            assert_eq!(sends(m.apply(Event::Woken, 0)), [Command::Listen { on: true }]);
+            let mut n = 0;
+            while !m.hear(if n < 40 && n % 9 != 8 { 0.6 } else { 0.1 }) {
+                n += 1;
+                assert!(n < 100, "silence has to end it");
+            }
+            assert_eq!(sends(m.act(Act::Talk(false), 0)), [Command::Listen { on: false }]);
+            let c = sends(m.apply(Event::Heard { text: "press safe".into(), confidence: 0.3 }, 0));
+            if !send {
+                assert!(c.is_empty() && m.typing, "unsure words are shown first");
+                continue;
+            }
+            assert!(matches!(&c[..], [Command::Run { request, from: From::Person, .. }] if request == "press safe"));
+            // What is risky still waits for a click, however it was asked for.
+            start(&mut m, 1, false);
+            ask(&mut m, 1, 7, 0);
+            assert!(m.apply(Event::Heard { text: "yes".into(), confidence: 0.9 }, 5000).iter().all(|e| !matches!(e, Effect::Send(Command::Answer { .. }))));
+            assert_eq!(m.view(), View::Asking(1));
+        }
+    }
+
+    #[test]
+    fn the_menu_opens_over_the_box_and_goes_first() {
+        let mut m = m();
+        m.act(Act::Menu, 0);
+        assert!(!m.menu, "only while typing");
+        m.act(Act::Open, 0);
+        m.act(Act::Menu, 0);
+        m.act(Act::Mode(Mode::Guide), 0);
+        assert!(!m.menu && m.typing && m.mode == Mode::Guide);
+        m.act(Act::Menu, 0);
+        m.act(Act::Close, 0);
+        assert!(!m.menu && m.typing, "Esc closes the menu first");
+        m.act(Act::Menu, 0);
+        m.type_in("o");
+        assert!(!m.menu, "typing goes on with the list");
+        m.act(Act::Close, 0);
+        assert!(!m.typing);
+    }
+
+    #[test]
+    fn a_problem_can_be_put_right_in_the_box() {
+        let mut m = m();
+        start(&mut m, 1, false);
+        m.apply(Event::Note { job: 1, text: "Nothing is called Print".into(), problem: true }, 0);
+        m.apply(Event::Finished { job: 1, ok: false, can_undo: 0 }, 0);
+        assert_eq!(m.act(Act::Again(1), 0), [Effect::Fill("task 1".into())]);
+        assert_eq!(m.view(), View::Typing);
     }
 }

@@ -1,5 +1,6 @@
 //! Wires the parts together. The island and the command line both run this same engine.
 
+pub mod diary;
 pub mod suggest;
 
 use deepdive_brain as brain;
@@ -15,6 +16,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{
+        atomic::{AtomicU32, Ordering::SeqCst},
         mpsc::{channel, Sender},
         Arc, Mutex, MutexGuard, PoisonError,
     },
@@ -147,9 +149,9 @@ impl Engine {
     }
 
     fn build_voice(&self) {
-        let config = lock(&self.0.config).voice.clone();
+        let config = lock(&self.0.config).clone();
         let me = Arc::downgrade(&self.0);
-        let voice = Voice::new(&config, move |e| {
+        let voice = Voice::new(&config.voice, config.detailed_logs, config.keep_logs_days, move |e| {
             if let Some(inner) = me.upgrade() {
                 Engine(inner).voiced(e);
             }
@@ -171,12 +173,13 @@ impl Engine {
                 Engine(inner).event(e);
             }
         };
+        let logged = |m: Arc<dyn Model>| Arc::new(diary::Logged(m)) as Arc<dyn Model>;
         let handle = brain::start(brain::Parts {
             config,
             screen: Arc::new(|| WindowsScreen::new().map(|s| Box::new(s) as Box<dyn Screen>)),
-            choose: choose.clone(),
-            plan,
-            fallback,
+            choose: logged(choose.clone()),
+            plan: plan.map(logged),
+            fallback: fallback.map(logged),
             emit: Arc::new(emit),
         });
         *lock(&self.0.choose) = Some(choose);
@@ -188,6 +191,7 @@ impl Engine {
 
     /// Returns at once, so it may be called from a window's own thread.
     pub fn send(&self, c: Command) {
+        diary::command(&c);
         match &c {
             Command::Reload => {
                 let me = self.clone();
@@ -196,7 +200,18 @@ impl Engine {
             }
             Command::TryVoice => {
                 let me = self.clone();
-                thread::spawn(move || me.try_voice());
+                thread::spawn(move || me.with_new_voice(Voice::sample));
+                return;
+            }
+            Command::TryName { name } => {
+                // Each waits on a thread of its own, so only the latest wish may count.
+                static LATEST: AtomicU32 = AtomicU32::new(0);
+                let (me, name, mine) = (self.clone(), name.clone(), LATEST.fetch_add(1, SeqCst) + 1);
+                thread::spawn(move || me.with_new_voice(|v| {
+                    if LATEST.load(SeqCst) == mine {
+                        v.try_name(name.as_deref());
+                    }
+                }));
                 return;
             }
             Command::Listen { on } => {
@@ -241,7 +256,9 @@ impl Engine {
             Err(e) => return self.event(Event::Note { job: 0, text: format!("The settings file has a mistake, so the old settings stay in use: {e}"), problem: true }),
         };
         let old = std::mem::replace(&mut *lock(&self.0.config), new.clone());
-        if old.voice != new.voice {
+        deepdive_types::trace::start(new.detailed_logs, new.keep_logs_days);
+        diary::settings(&new);
+        if old.voice != new.voice || (old.detailed_logs, old.keep_logs_days) != (new.detailed_logs, new.keep_logs_days) {
             self.build_voice();
         }
         if old.models != new.models || old.links.open_jarvis != new.links.open_jarvis {
@@ -251,14 +268,14 @@ impl Engine {
         }
     }
 
-    /// Comes right after a change of the voice, so it waits until that is in use.
-    fn try_voice(&self) {
-        for _ in 0..100 {
+    /// Trying a voice or a name comes right after changing it in the settings, so this waits until that is in use.
+    fn with_new_voice(&self, what: impl FnOnce(&Voice)) {
+        for i in 1..=100 {
             {
                 let _one = lock(&self.0.reloading);
-                if Config::load().map_or(true, |c| c.voice == lock(&self.0.config).voice) {
+                if i == 100 || Config::load().map_or(true, |c| c.voice == lock(&self.0.config).voice) {
                     if let Some(v) = &*lock(&self.0.voice) {
-                        v.sample();
+                        what(v);
                     }
                     return;
                 }
@@ -307,6 +324,8 @@ impl Engine {
     fn voiced(&self, e: Event) {
         match &e {
             Event::State { state: State::Ready } if !lock(&self.0.guard).jobs.is_empty() => return,
+            // Words that were still on their way when listening was cancelled.
+            Event::Hearing { .. } if *lock(&self.0.ear) != Ear::Open => return,
             Event::Heard { .. } => {
                 if std::mem::take(&mut *lock(&self.0.ear)) == Ear::Cancelled {
                     // Nothing was said, as far as anyone is concerned; the island still has to hear that listening is over.
@@ -319,6 +338,7 @@ impl Engine {
     }
 
     fn event(&self, e: Event) {
+        diary::event(&e);
         self.guard(&e);
         self.speak(&e);
         let bus = lock(&self.0.bus).clone();
@@ -437,7 +457,7 @@ impl Engine {
             }
         }
         if let Some(b) = lock(&self.0.brain).clone() {
-            b.takeover(why);
+            if t == Takeover::EscTwice { b.takeover(why) } else { b.hands(why) }
         }
     }
 
@@ -529,6 +549,7 @@ mod tests {
         let words = || Event::Heard { text: "click Send".into(), confidence: 0.9 };
         *lock(&e.0.ear) = Ear::Open;
         e.send(Command::Stop { job: None });
+        e.voiced(Event::Hearing { text: "click".into() });
         e.voiced(words());
         assert!(matches!(&lock(&heard)[..], [Event::Heard { text, .. }] if text.is_empty()));
         lock(&heard).clear();

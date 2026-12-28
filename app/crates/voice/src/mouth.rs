@@ -7,7 +7,7 @@
 
 use crate::{
     ear,
-    helper::{com, problem, Out, Setup, Shared},
+    helper::{com, log, problem, Out, Setup, Shared},
     kitten::{self, Kitten},
     player::{piece, Player, Pretend, Speakers},
     stream::{format, RATE, WAVE},
@@ -21,6 +21,7 @@ use std::{
         Arc,
     },
     thread,
+    time::Instant,
 };
 use windows::Win32::{
     Foundation::HGLOBAL,
@@ -111,8 +112,12 @@ impl Voices {
     fn load(&mut self, setup: &Setup) {
         if !std::mem::replace(&mut self.looked, true) && setup.speaker != "windows" && setup.language.starts_with("en") {
             if let Some(folder) = kitten::folder() {
+                let began = Instant::now();
                 match Kitten::open(&folder) {
-                    Ok(k) => self.kitten = Some(k),
+                    Ok(k) => {
+                        self.kitten = Some(k);
+                        log("voice", format_args!("speaking model loaded in {} ms", began.elapsed().as_millis()));
+                    }
                     Err(why) => problem(format!("The KittenTTS voice could not start, so Windows' voice is used: {why}")),
                 }
             }

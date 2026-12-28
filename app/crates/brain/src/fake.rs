@@ -136,7 +136,7 @@ impl Screen for Desk {
             w.searches.push(s.clone());
             w.files.clone()
         });
-        files.into_iter().filter(|f| s.words.iter().all(|w| f.path.to_lowercase().contains(w))).for_each(found);
+        files.into_iter().filter(|f| s.words.iter().all(|w| { let low = f.path.to_lowercase(); if s.near { deepdive_types::near(w, &low).is_some() } else { low.contains(w) } })).for_each(found);
         !stopped()
     }
     fn fact(&mut self, f: Fact) -> Result<String, ScreenError> {

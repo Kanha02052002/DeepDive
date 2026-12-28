@@ -40,6 +40,7 @@ const PLACES: &[&str] = &[
     "on my pc", "in my pc", "on this pc", "in this pc", "on my laptop", "in my laptop", "on this laptop", "in this laptop", "on my disk", "on my drive", "on my machine", "in my files", "anywhere",
     "in my downloads", "in downloads", "in my documents", "on my desktop",
 ];
+const CONTROLS: &[&str] = &["button", "icon", "menu", "tab", "window", "option", "link", "dialog", "box", "error", "message"];
 /// Words that say nothing about a name.
 const FILLER: &[&str] = &["a", "an", "the", "my", "our", "some", "any", "all", "of", "with", "for", "in", "on", "that", "is", "named", "called", "name", "titled", "please", "me", "have", "has", "from", "about", "i", "it"];
 
@@ -51,7 +52,7 @@ fn what(s: &str) -> Option<(Search, String, bool)> {
         (s, sure) = (rest.trim(), true);
     }
     // Quoted, or after "named", it is the name itself.
-    let named = [" named ", " called ", " titled ", " with the name ", " with name "].iter().find_map(|n| s.to_lowercase().find(n).map(|at| (at, at + n.len())));
+    let named = [" named ", " called ", " titled ", " with the name ", " with name ", " with a name ", " by the name of ", " by the name ", " by name ", " name is ", " whose name is "].iter().find_map(|n| s.to_lowercase().find(n).map(|at| (at, at + n.len())));
     let (about, name) = match named {
         Some((at, end)) if s.is_char_boundary(at) && s.is_char_boundary(end) => (&s[..at], unquote(s[end..].trim())),
         _ => (s, ""),
@@ -78,7 +79,7 @@ fn what(s: &str) -> Option<(Search, String, bool)> {
         return None;
     }
     let shown = if look.is_empty() { format!("{} files", kinds[0]) } else { format!("\"{}\"", look.join(" ")) };
-    Some((Search { words: look, kinds: if folders_only { vec![] } else { kinds }, folders_only, most: 200 }, shown, sure))
+    Some((Search { words: look, kinds: if folders_only { vec![] } else { kinds }, folders_only, most: 200, near: false }, shown, sure))
 }
 
 fn finding(s: &str, raw: &str) -> Option<Step> {
@@ -89,14 +90,26 @@ fn finding(s: &str, raw: &str) -> Option<Step> {
         if let Some((_, r)) = scoped.and_then(|(_, r)| lead(r, &["for"])) {
             return what(r).map(make);
         }
-        return what(rest).filter(|w| w.2).map(make);
+        // "Find my resume" is about something of one's own, so it is a file unless a control is named.
+        let mine = lead(s, &["find", "locate", "look for"]).and_then(|(_, r)| lead(r, &["my"])).is_some() && !words(rest).iter().any(|w| CONTROLS.contains(&w.as_str()));
+        return what(rest).filter(|w| w.2 || mine).map(make);
     }
     let saved = lead(s, &["where did i save", "where did i put", "where did i keep", "where have i saved", "where is my", "where's my", "where are my"]);
     if let Some((_, rest)) = saved {
         return what(rest).map(make);
     }
-    let (_, rest) = lead(s, &["where is", "where's", "where are"])?;
-    what(rest).filter(|w| w.2).map(make)
+    if let Some((_, rest)) = lead(s, &["where is", "where's", "where are"]) {
+        return what(rest).filter(|w| w.2).map(make);
+    }
+    // "Can you see any folder with name Taxes", "I need the file called notes": said in many ways, but it names a file or folder.
+    let (_, rest) = lead(s, &[
+        "can you see", "do you see", "see if there is", "see if i have", "see", "can i find", "can we find", "help me find", "help me look for", "i want to find", "i am looking for", "i'm looking for", "im looking for", "i cannot find",
+        "i can't find", "i cant find", "i lost", "i need", "check if there is", "check whether there is", "check if i have", "check for", "do you know where", "do you have", "do we have", "have i got", "have we got", "is there any", "any",
+        "tell me where", "tell me if there is", "tell me if i have",
+    ])?;
+    let said = words(rest);
+    let file = said.iter().any(|w| FILES.contains(&w.as_str())) && !said.iter().any(|w| CONTROLS.contains(&w.as_str()));
+    what(rest).filter(|w| file && !w.0.words.is_empty()).map(make)
 }
 
 fn number(word: &str) -> Option<usize> {
@@ -112,7 +125,8 @@ fn chosen(s: &str) -> Option<(With, usize)> {
     let said = words(inside.map_or(rest, |(r, _)| r));
     let said: Vec<&str> = said.iter().map(String::as_str).filter(|w| !["the", "file", "result", "number", "no"].contains(w)).collect();
     let n = match said[..] {
-        ["it"] | ["that"] | ["this"] if inside.is_some() || how == With::Open => 1,
+        ["it"] => 1,
+        ["that"] | ["this"] if inside.is_some() || how == With::Open => 1,
         [n, "one"] => number(n)?,
         [n] => number(n)?,
         _ => return None,
@@ -123,7 +137,7 @@ fn chosen(s: &str) -> Option<(With, usize)> {
 /// "The second one", "2", "number two": which of a list.
 pub fn nth(s: &str) -> Option<usize> {
     let said = words(s);
-    let said: Vec<&str> = said.iter().map(String::as_str).filter(|w| !["the", "number", "option", "please"].contains(w)).collect();
+    let said: Vec<&str> = said.iter().map(String::as_str).filter(|w| !["the", "number", "option", "please", "no", "i", "meant", "mean", "actually"].contains(w)).collect();
     match said[..] {
         [n] | [n, "one"] => number(n),
         _ => None,
@@ -198,6 +212,7 @@ pub fn good(f: &FoundFile, s: &Search) -> bool {
 /// The best first: a name that is just what was asked, the person's own folders, then the newest.
 pub fn sort(found: &mut [FoundFile], s: &Search) {
     let wanted = s.words.join(" ");
+    let far = |name: &str| s.words.iter().map(|w| deepdive_types::near(w, name).unwrap_or(9)).sum::<usize>();
     let rank = |f: &FoundFile| {
         let low = f.path.to_lowercase();
         let name = low.rsplit('\\').next().unwrap_or(&low);
@@ -206,7 +221,7 @@ pub fn sort(found: &mut [FoundFile], s: &Search) {
         let exact = stem == wanted || name == wanted;
         let as_words = s.words.iter().all(|w| words(w).iter().all(|w| whole.contains(w)));
         let hidden = HIDDEN.iter().any(|p| low.contains(p));
-        (hidden, !exact, !as_words, std::cmp::Reverse(f.changed))
+        (hidden, !exact, far(name), !as_words, std::cmp::Reverse(f.changed))
     };
     found.sort_by_cached_key(rank);
 }
@@ -241,6 +256,8 @@ mod tests {
             ("can you look for a file named WWE in my system", "wwe", ""), ("find the file budget 2026.xlsx", "budget 2026 xlsx", ""), ("where did i save my resume", "resume", ""), ("find my college photos", "college", "jpg"),
             ("search my computer for train ticket", "train ticket", ""), ("where is my aadhaar pdf", "aadhaar", "pdf"), ("find invoice.pdf", "", ""), ("locate the folder called Taxes", "taxes", ""), ("is there a file called notes.txt on my pc?", "notes.txt", ""),
             ("find wwe on my laptop", "wwe", ""), ("show me my videos", "", "mp4"),
+            ("can you see any folder with name Cypberpunk", "cypberpunk", ""), ("do you see a folder named Taxes?", "taxes", ""), ("I'm looking for a file called notes", "notes", ""), ("is there any folder by the name of Taxes", "taxes", ""),
+            ("any file named wwe in my system?", "wwe", ""), ("I can't find my tax documents", "tax", ""), ("do you know where the folder Holiday is", "holiday", ""),
         ] {
             let s = whole(said);
             if said == "find invoice.pdf" {
@@ -251,7 +268,7 @@ mod tests {
             assert_eq!((f.words.join(" ").as_str(), f.kinds.first().map_or("", String::as_str)), (look, kind), "{said}");
         }
         assert!(whole("locate the folder called Taxes").find.unwrap().folders_only);
-        for said in ["find the save button", "click File", "open the file menu", "where is the save button", "search for cats", "find cheap flights", "look for a hotel in Pune", "where is Paris", "show me the desktop", "open notepad", "is there life on Mars?"] {
+        for said in ["find the save button", "click File", "open the file menu", "where is the save button", "search for cats", "find cheap flights", "look for a hotel in Pune", "where is Paris", "show me the desktop", "open notepad", "is there life on Mars?", "can you see the file menu", "do you see the new folder button", "i need a hotel", "any ideas for dinner", "can you see this", "check for updates", "do you have a name"] {
             assert_ne!(whole(said).kind, Kind::Find, "{said}");
         }
     }

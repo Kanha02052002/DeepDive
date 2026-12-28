@@ -1,4 +1,4 @@
-//! DeepDive's face: the island on the screen's top edge, the companion that points at things, the icon near the clock and
+//! DeepDive's face: the island near the screen's top edge, the companion that points at things, the icon near the clock and
 //! the settings window.
 //!
 //! ```no_run
@@ -23,6 +23,8 @@ pub mod icons;
 #[doc(hidden)]
 pub mod logo;
 #[doc(hidden)]
+pub mod mark;
+#[doc(hidden)]
 pub mod paint;
 #[doc(hidden)]
 pub mod pick;
@@ -43,8 +45,6 @@ pub mod text;
 pub mod theme;
 #[doc(hidden)]
 pub mod tray;
-#[doc(hidden)]
-pub mod water;
 mod win;
 
 pub use pick::{Hit, HitKind};
@@ -122,6 +122,8 @@ pub struct Services {
     pub history: Call<usize, Vec<Past>>,
     /// Whether the KittenTTS voices are on this computer.
     pub has_kitten: Call<(), bool>,
+    /// The languages that can be listened for: "en-US" and "English (United States)".
+    pub languages: Call<(), Vec<(String, String)>>,
     /// Apps and files whose names fit what is being typed. Runs on a thread of its own and has to end soon after it is no
     /// longer wanted.
     pub suggest: Box<Suggest>,
@@ -141,6 +143,7 @@ impl Default for Services {
             can_wake: false,
             history: Box::new(|_| Vec::new()),
             has_kitten: Box::new(|_| false),
+            languages: Box::new(|_| Vec::new()),
             suggest: Box::new(|_, _, _| {}),
         }
     }

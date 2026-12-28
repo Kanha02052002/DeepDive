@@ -30,6 +30,8 @@ pub enum How {
     OnlyOne,
     Model(f32),
     Planned,
+    /// Nothing is called that, but this is spelled or named almost the same. Always asked first.
+    Near,
     /// The person was shown several and said yes to this one.
     Shown,
 }
@@ -46,6 +48,7 @@ impl How {
             Self::OnlyOne => "only one",
             Self::Model(_) => "model",
             Self::Planned => "planned",
+            Self::Near => "near",
             Self::Shown => "shown",
         }
     }
@@ -155,6 +158,15 @@ pub fn by_words(step: &Step, pool: &[&Element]) -> Pick {
         [] => {}
         many => return Pick::Several(many.iter().map(|e| (*e).clone()).collect()),
     }
+    // "7" is the button "Seven", and the other way round.
+    let digits = |s: &str| words(s).iter().map(|w| crate::steps::number(w).map_or(w.clone(), |n| n.to_string())).collect::<Vec<_>>();
+    let want = digits(&step.target);
+    if want.iter().any(|w| w.parse::<u32>().is_ok()) {
+        let same: Vec<_> = pool.iter().filter(|e| e.enabled && digits(&label(e)) == want).collect();
+        if let [e] = same[..] {
+            return one(e, How::Exact);
+        }
+    }
     if step.kind == Kind::Type && step.target.is_empty() {
         let focused: Vec<_> = pool.iter().filter(|e| e.focused).collect();
         if let [e] = focused[..] {
@@ -189,6 +201,54 @@ pub fn shortlist<'a>(request: &str, pool: &[&'a Element], limit: usize) -> (Vec<
 /// Is every one of these words there?
 pub fn has_all(have: &[String], want: &[String]) -> bool {
     !want.is_empty() && want.iter().all(|w| have.contains(w))
+}
+
+/// The words that name the thing: "the Save icon" is about "save".
+fn naming(step: &Step) -> Vec<String> {
+    const KIND: &[&str] = &["button", "icon", "checkbox", "box", "menu", "tab", "link", "field", "item", "dropdown", "list", "slider", "option", "switch", "sign", "symbol", "thing", "one", "entry"];
+    let said = words(if step.other.is_empty() { &step.target } else { &step.other });
+    let left: Vec<String> = said.iter().filter(|w| !STOP.contains(&w.as_str()) && !KIND.contains(&w.as_str())).cloned().collect();
+    if left.is_empty() { said } else { left }
+}
+
+/// Does the control's name leave out something the person said? Then it may well be another one: "Save" for "Save changes".
+pub fn another(step: &Step, e: &Element) -> bool {
+    // "The thick letters" describes it, and that is what the model is for. "The Export button" is a name.
+    let said = words(&step.raw);
+    let named = |w: &&str| said.last().is_some_and(|l| l == w);
+    if said.iter().any(|w| w == "the") && (["one", "thing"].iter().any(|w| named(&w)) || naming(step).len() > 1 && !["button", "checkbox", "menu", "tab", "link", "field", "box"].iter().any(|w| named(&w))) {
+        return false;
+    }
+    let have = words(&format!("{} {} {}", e.name, e.help, e.automation_id));
+    !naming(step).iter().all(|w| have.iter().any(|h| h == w || w.len() > 3 && ratio(w, h) >= NEAR))
+}
+
+/// How alike two names must be for one to be offered for the other: "Itallic", or "Cesaria" for "Kesariya".
+const NEAR: f32 = 0.75;
+
+/// The controls that have every word of it in their names, when there is more than one: "Save" for "Save As" and "Save All".
+pub fn sharing(step: &Step, pool: &[&Element]) -> Vec<String> {
+    let want = naming(step);
+    let mut out: Vec<String> = vec![];
+    for e in pool.iter().filter(|e| e.enabled && has_all(&words(&label(e)), &want)) {
+        if !out.contains(&label(e)) {
+            out.push(label(e));
+        }
+    }
+    out
+}
+
+/// The controls whose names are closest to what was said, best first, when any is close at all.
+pub fn nearest<'a>(step: &Step, pool: &[&'a Element]) -> Vec<&'a Element> {
+    let want = naming(step);
+    let said = want.join(" ");
+    let mut near: Vec<(f32, &Element)> = pool.iter().filter(|e| e.enabled).map(|e| {
+        let have = words(&label(e));
+        (if has_all(&have, &want) { 1.0 } else if said.len() > 3 { ratio(&said, &have.join(" ")) } else { 0.0 }, *e)
+    }).filter(|n| n.0 >= NEAR).collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let best = near.first().map_or(0.0, |n| n.0);
+    near.into_iter().filter(|n| n.0 > best - 0.08).map(|n| n.1).collect()
 }
 
 /// Does the control have any telling word of the request in its name?

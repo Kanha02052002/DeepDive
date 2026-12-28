@@ -213,6 +213,11 @@ fn site_last(s: &str) -> Option<(&str, &'static Site)> {
     (!rest.is_empty()).then_some((rest, site))
 }
 
+/// Whether it ends with where to look: "search for shoes on Google".
+pub fn names_place(s: &str) -> bool {
+    site_last(s).is_some()
+}
+
 /// A search on a site that offers none becomes a Google search that names it.
 fn on(site: &Site, query: &str) -> Option<Step> {
     if site.search.is_some() { searching(site, query) } else { google(&format!("{} on {}", unquote(query), site.names[0])) }
@@ -248,11 +253,22 @@ pub fn parse(s: &str) -> Option<Step> {
         };
     }
     if let Some((verb, rest)) = lead(s, &["search", "look for", "find me", "find", "play", "watch", "listen to", "google", "show me", "show"]).filter(|(_, r)| !r.is_empty()) {
-        // "search YouTube for cats", "search on google for cats"
-        let place = lead(rest, &["on", "in"]).map_or(rest, |(_, r)| r);
+        // "google can you search on google for cats": the request was put behind the word once more.
+        if verb == "google" {
+            let again = crate::sense::tidy(rest);
+            if let Some(found) = lead(&again, &["search", "google"]).and_then(|_| parse(&again)) {
+                return Some(found);
+            }
+        }
+        // "search YouTube for cats", "search on google for cats", "search on google cats"
+        let on_it = lead(rest, &["on", "in"]).map(|(_, r)| r);
+        let place = on_it.unwrap_or(rest);
         let place = lead(place, &["the"]).map_or(place, |(_, r)| r);
         for (site, query) in site_first(place).into_iter().filter(|_| verb == "search") {
             if let Some((_, query)) = lead(query, &["for"]).filter(|(_, q)| !q.is_empty()) {
+                return on(site, query);
+            }
+            if on_it.is_some() && !query.is_empty() && !ordinary(site.names[0]) {
                 return on(site, query);
             }
         }

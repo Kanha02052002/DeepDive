@@ -1,0 +1,434 @@
+<!doctype html><html lang="en" data-theme="dark" data-dir="line"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DeepDive redesign</title>
+<meta name="claude:search" content="Clickable prototype of the whole DeepDive app: the island at the top of the screen, every state of its panel, seven settings pages, the pointer and the tray menu, on a pretend desktop. Two design directions, Waterline and Deep, in dark, light and high contrast.">
+<style>
+:root{--face:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;--show:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;--r:9px;--R:14px}
+[data-theme=dark]{color-scheme:dark;--back:#111214;--raised:#1f2124;--line:#2f3236;--btn:#2a2d31;--text:#edeeef;--soft:#a3a7ad;--acc:#f5c542;--onacc:#1c1703;--acctext:#f5c542;--tint:#2f2a1a;--run:#edeeef;--onrun:#17181a;--water:#e4e7ea;--mark:#f5c542;--sea:#1f2124;--knob:#edeeef;--off:#53575d}
+[data-theme=light]{color-scheme:light;--back:#fcfcfb;--raised:#f1f1ee;--line:#dcdcd8;--btn:#e5e5e1;--text:#1b1c1e;--soft:#575a5f;--acc:#f5c542;--onacc:#1c1703;--acctext:#735000;--tint:#faeabd;--run:#1b1c1e;--onrun:#fff;--water:#3a4148;--mark:#b57800;--sea:#ecece8;--knob:#fff;--off:#85888c}
+[data-dir=deep][data-theme=dark]{--back:#0a1e23;--raised:#112d33;--line:#28484e;--btn:#1b3f47;--text:#e9f3f1;--soft:#a3bfbd;--run:#a9ded7;--onrun:#0a1e23;--water:#83ccc6;--tint:#38341b;--sea:#11353c;--knob:#e9f3f1;--off:#4b6c71}
+[data-dir=deep][data-theme=light]{--back:#f5faf8;--raised:#e6f0ed;--line:#bfd4cf;--btn:#d6e6e2;--text:#0f2a2f;--soft:#3f5d61;--run:#14535b;--onrun:#fff;--water:#1c6871;--acctext:#694700;--tint:#f7e6b0;--mark:#a56c00;--sea:#d9eae6;--knob:#fff;--off:#6d8b8d}
+[data-theme=hc],[data-dir=deep][data-theme=hc]{color-scheme:dark;--back:#000;--raised:#000;--line:#fff;--btn:#000;--text:#fff;--soft:#fff;--acc:#1aebff;--onacc:#000;--acctext:#1aebff;--tint:#000;--run:#1aebff;--onrun:#000;--water:#fff;--mark:#1aebff;--sea:#000;--knob:#fff;--off:#000}
+[data-dir=deep]{--r:18px;--R:22px}
+*{box-sizing:border-box;margin:0;min-width:0}
+body{background:var(--back);color:var(--text);font:400 14px/20px var(--face);overflow-x:clip}
+button,input,textarea{font:inherit;color:inherit;background:none;border:0;padding:0;border-radius:0}
+button{cursor:pointer;text-align:left}
+:focus-visible{outline:2px solid var(--text);outline-offset:2px}
+svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.wrap{max-width:1312px;margin:0 auto;padding:0 16px}
+/* outside the app */
+header .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding-block:12px}
+h1{font:600 20px/28px var(--show);margin-right:auto}
+.seg{position:relative;display:flex;flex-wrap:wrap;gap:2px;background:var(--raised);border-radius:10px;padding:3px}
+.seg button{min-height:34px;padding:0 12px;border-radius:7px;color:var(--soft)}
+.seg button:hover{color:var(--text)}
+.seg button[aria-pressed=true]{background:var(--btn);color:var(--text)}
+[data-theme=hc] .seg{outline:1px solid var(--line)}[data-theme=hc] .seg button[aria-pressed=true]{background:var(--acc);color:var(--onacc)}
+.strip{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding-bottom:12px}
+.strip>div{display:flex;flex-wrap:wrap;align-items:center;gap:2px}
+.strip b{font-weight:400;color:var(--soft);margin-right:6px}
+.strip button{min-height:32px;padding:0 9px;border-radius:7px;color:var(--text)}
+.strip button:hover{background:var(--raised)}
+.strip button[aria-pressed=true]{background:var(--btn)}
+[data-theme=hc] .strip button[aria-pressed=true]{background:var(--acc);color:var(--onacc)}
+/* pretend desktop */
+#desk{position:relative;height:clamp(640px,calc(100vh - 170px),800px);border-radius:12px;overflow:hidden;background:#41525b;isolation:isolate;color:#1d2529;user-select:none;-webkit-user-select:none}
+[data-theme=light] #desk{background:#a9bcc1}[data-theme=hc] #desk{background:#000;outline:1px solid #fff;color:#fff}
+#wall{position:absolute;inset:0;width:100%;height:100%}
+[data-theme=hc] #wall{display:none}
+.pw{position:absolute;background:#eef1f1;border-radius:8px;overflow:hidden;font-size:13px;line-height:18px}
+[data-theme=dark] .pw{background:#2b3336;color:#e4e9ea}[data-theme=hc] .pw{background:#000;border:1px solid #fff}
+.pw .bar{height:32px;display:flex;align-items:center;padding:0 12px;background:#dfe5e6}
+[data-theme=dark] .pw .bar{background:#353f43}[data-theme=hc] .pw .bar{background:#000;border-bottom:1px solid #fff}
+.pw .in{padding:12px 14px}
+.pw .ln{border-bottom:1px solid #8a999d55;padding:6px 0}
+.pw .bt{display:inline-block;margin:12px 8px 0 0;padding:6px 16px;border-radius:5px;background:#cfd8da}
+[data-theme=dark] .pw .bt{background:#47545a}[data-theme=hc] .pw .bt{background:#000;border:1px solid #fff}
+#mail{left:7%;top:200px;width:min(46%,470px);height:292px}#note{right:7%;top:270px;width:min(38%,400px);height:230px}
+#notet{white-space:pre-wrap;overflow-wrap:anywhere}
+#task{position:absolute;left:0;right:0;bottom:0;height:44px;background:#26323a;color:#eef2f3;display:flex;align-items:center;justify-content:flex-end;gap:4px;padding:0 14px;z-index:3}
+[data-theme=light] #task{background:#dbe4e6;color:#1d2529}[data-theme=hc] #task{background:#000;border-top:1px solid #fff}
+#tray{position:relative;width:36px;height:36px;display:grid;place-items:center;border-radius:6px}#tray:hover{background:#8883}
+#tray .n{position:absolute;right:3px;top:3px;width:9px;height:9px;border-radius:50%;background:#f5c542;border:2px solid #26323a;opacity:0}
+#tray.q .n{opacity:1}#clock{font-size:13px;padding-left:8px;font-variant-numeric:tabular-nums}
+/* tray menu */
+#menu{position:absolute;z-index:9;width:252px;background:var(--back);color:var(--text);border:1px solid var(--line);border-radius:var(--R);padding:6px;visibility:hidden;opacity:0;transform:translateY(6px);transition:transform .4s var(--e),opacity .16s,visibility 0s .16s}
+#menu.on{visibility:visible;opacity:1;transform:none;transition:transform .4s var(--e),opacity .12s}
+#menu button{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:0 10px;border-radius:calc(var(--r) - 2px)}
+#menu button:hover,#menu button:focus-visible{background:var(--btn);outline-offset:-2px}
+#menu i{width:16px;flex:none}#menu hr{border:0;border-top:1px solid var(--line);margin:6px 10px}
+/* island */
+#isl{position:absolute;top:0;width:0;height:0;z-index:7;color:var(--text)}
+#isl>svg{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
+#shape{fill:var(--back);stroke:var(--line);stroke-width:1}
+#clip{position:absolute;left:-1000px;top:0;width:2000px;height:900px}
+#clip>svg{position:absolute;left:1000px;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
+#sea{fill:var(--sea)}#wl0{stroke:var(--line);fill:none;stroke-width:1.5}#wl1{stroke:var(--mark);fill:none;stroke-width:2;stroke-linecap:round}
+#port{position:absolute;left:1000px;top:0;pointer-events:none;z-index:2}
+.lay{position:absolute;top:0;opacity:0;transition:opacity .09s}
+.lay.on{opacity:1;transition:opacity .22s .05s}
+.lay .ps{display:block;flex:none}
+.hit{display:flex;align-items:center;border-radius:0 0 18px 18px;outline-offset:-4px}
+.t{font:600 16px/22px var(--face);overflow-wrap:anywhere}.d{color:var(--soft)}.s{font-size:13px;line-height:18px;color:var(--soft)}.warn{color:var(--acctext)}
+.btn{min-height:34px;padding:0 14px;border-radius:var(--r);background:var(--btn);white-space:nowrap;text-align:center;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background-color .1s}
+.btn:hover{background:color-mix(in srgb,var(--btn),var(--text) 12%)}
+.btn.main{background:var(--acc);color:var(--onacc);font-weight:600}.btn.main:hover{background:color-mix(in srgb,var(--acc),#fff 24%)}
+.btn.quiet{background:none;color:var(--soft)}.btn.quiet:hover{color:var(--text)}
+.btn:disabled{opacity:.5;cursor:default}
+[data-theme=hc] .btn{outline:1px solid var(--line);outline-offset:-1px}[data-theme=hc] .btn:hover{background:var(--acc);color:var(--onacc)}[data-theme=hc] .btn.quiet:hover{color:var(--onacc)}
+[data-theme=hc] :focus-visible{outline:3px solid var(--acc)!important;outline-offset:2px!important}
+.tap{width:34px;height:34px;border-radius:var(--r);display:grid;place-items:center;color:var(--soft);flex:none}.tap:hover{background:var(--btn);color:var(--text)}[data-theme=hc] .tap:hover{background:var(--acc);color:var(--onacc)}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+.head{display:grid;grid-template-columns:48px minmax(0,1fr) auto;gap:0 16px;align-items:center;padding:14px 20px}
+.head .ps{width:48px;height:48px;align-self:start}
+.head.low{grid-template-columns:48px minmax(0,1fr)}.head.low .btns{grid-column:1/-1;justify-content:flex-end;margin-top:14px}
+.head .w>*+*{margin-top:3px}
+.wl{height:2px}.wl.tall{height:46px}
+.one{display:flex;align-items:center;gap:10px;height:46px;padding:0 7px 0 12px;white-space:nowrap}
+.one .ps{width:32px;height:32px}.one .g{flex:1;border-radius:0;overflow:hidden;text-overflow:ellipsis}
+.list{padding:8px;max-height:308px;overflow:auto;scrollbar-width:thin}
+.it{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:4px 12px;border-radius:var(--r)}
+.it:hover{background:color-mix(in srgb,var(--back),var(--raised) 60%)}.it.on{background:var(--raised)}
+.it svg{color:var(--soft)}.it .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it .p{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.it .e{opacity:0}.it.on .e,.it:hover .e,.it .e.num{opacity:1}
+[data-theme=hc] .it.on,[data-theme=hc] .it:hover{outline:2px solid var(--acc);outline-offset:-2px}
+.step{display:flex;align-items:center;gap:12px;min-height:36px;padding:0 12px}.step u{width:16px;height:16px;display:grid;place-items:center;flex:none;text-decoration:none;color:var(--soft)}
+.step u::after{content:"";width:6px;height:6px;border-radius:50%;background:var(--soft)}.step.now u::after{width:9px;height:9px;background:var(--mark)}.step.ok u::after{display:none}.step.next{color:var(--soft)}
+.jobr{display:flex;align-items:center;gap:12px;padding:8px 12px}.jobr>div{flex:1}.jobr .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 12px;border-top:1px solid var(--line)}.foot .s{flex:1 0 auto}
+#ask,#said{display:block;width:100%;font:400 20px/28px var(--show);outline:0;resize:none;overflow:hidden;caret-color:var(--mark);user-select:text;-webkit-user-select:text}
+#ask::placeholder{color:var(--soft);opacity:1}
+.words{font:400 20px/28px var(--show);min-height:28px;overflow-wrap:break-word}.words span{transition:color .18s}
+.disk{display:flex;align-items:center;gap:12px;min-height:36px;padding:0 12px}.disk i{flex:1;height:6px;border-radius:3px;background:var(--btn);overflow:hidden}.disk i b{display:block;height:100%;border-radius:3px;background:var(--text)}[data-theme=hc] .disk i{outline:1px solid #fff}
+.minis{display:flex;align-items:center;gap:5px}.mini{display:block;width:18px;height:18px}
+.modes{position:relative;display:flex;background:var(--raised);border-radius:var(--r);padding:3px}
+.modes i{position:absolute;left:0;top:3px;bottom:3px;border-radius:calc(var(--r) - 3px);background:var(--btn);transition:transform .31s var(--e),width .31s var(--e),background-color .2s}.modes[data-on=Live] i{background:var(--tint)}
+.modes button{position:relative;min-height:30px;padding:0 12px;border-radius:calc(var(--r) - 3px);color:var(--soft);transition:color .15s;text-align:center;white-space:nowrap}.modes button:hover,.modes [aria-checked=true]{color:var(--text)}.modes[data-on=Live] [aria-checked=true]{color:var(--acctext)}
+[data-dir=line] .modes{box-shadow:inset 0 0 0 1px var(--line)}
+[data-theme=hc] .modes{box-shadow:inset 0 0 0 1px #fff}[data-theme=hc] .modes i,[data-theme=hc] .modes[data-on=Live] i{background:var(--acc)}[data-theme=hc] .modes [aria-checked=true],[data-theme=hc] .modes[data-on=Live] [aria-checked=true]{color:var(--onacc)}
+.sw{display:flex;align-items:center;gap:10px;min-height:34px}
+.sw u,.tog u{position:relative;width:38px;height:22px;border-radius:11px;background:var(--off);flex:none;transition:background-color .3s}
+.sw u::after,.tog u::after{content:"";position:absolute;top:4px;height:14px;left:4px;right:20px;border-radius:7px;background:var(--knob);transition:left .235s var(--e),right .47s var(--e),background-color .3s}
+[aria-checked=true]>u{background:var(--run)}[aria-checked=true]>u::after{left:20px;right:4px;background:var(--onrun);transition:left .47s var(--e),right .235s var(--e),background-color .3s}
+[data-theme=hc] .sw u,[data-theme=hc] .tog u{outline:1px solid #fff}
+.micon{display:grid;place-items:center;color:var(--acctext);width:16px}
+/* direction two: a narrow column with the porthole in the middle, and water in the panel itself */
+[data-dir=deep] .head,[data-dir=deep] .head.low{display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;padding:14px 22px 16px}
+[data-dir=deep] .head .ps{width:84px;height:84px;align-self:center}
+[data-dir=deep] .head .w{width:100%}[data-dir=deep] .t{font:600 18px/24px var(--show)}
+[data-dir=deep] .head .btns{width:100%;margin-top:6px;justify-content:center;flex-direction:column}[data-dir=deep] .head .btns.pair{flex-direction:row}[data-dir=deep] .head .btns.pair .btn{flex:1}
+[data-dir=deep] .btn{min-height:40px;border-radius:20px;padding:0 18px}[data-dir=deep] .tap{border-radius:50%;width:38px;height:38px}
+[data-dir=deep] .one{height:auto;flex-direction:column;gap:8px;padding:10px 20px 14px;text-align:center;white-space:normal}[data-dir=deep] .one .ps{width:52px;height:52px}[data-dir=deep] .one .tap.x{position:absolute;right:8px;top:8px}
+[data-dir=deep] .wl{display:none}[data-dir=deep] .wl.tall{display:block;height:28px}
+[data-dir=deep] .list{padding:0 10px 10px}[data-dir=deep] .foot{border:0;justify-content:center;padding:6px 16px 16px}[data-dir=deep] .foot .modes{width:100%}[data-dir=deep] .foot .modes button{flex:1;padding:0 4px;min-height:36px}[data-dir=deep] .foot .s{display:none}[data-dir=deep] .foot .sw{margin-right:auto}
+[data-dir=deep] #ask,[data-dir=deep] #said,[data-dir=deep] .words{text-align:center}[data-dir=deep] .askrow{flex-direction:column;align-items:center}[data-dir=deep] .btn:not(.main):not(.quiet),[data-dir=deep] .it.on{background:var(--btn)}
+[data-dir=deep] .btn:not(.main):not(.quiet):hover{background:color-mix(in srgb,var(--btn),var(--text) 12%)}
+[data-dir=deep] .it .p{display:none}[data-dir=deep] .it .n{flex:1;white-space:normal;overflow-wrap:anywhere}
+[data-dir=deep] .step{position:relative}[data-dir=deep] .step:not(:last-child)::before{content:"";position:absolute;left:19px;top:27px;height:18px;width:2px;background:var(--line)}
+.askrow{display:flex;gap:8px;align-items:center}.askrow>:first-child{flex:1;width:100%}
+/* the pointer */
+#comp{position:absolute;left:0;top:0;width:0;height:0;z-index:8;pointer-events:none;opacity:0}#comp svg{position:absolute;overflow:visible}
+#lab{position:absolute;top:-39px;left:25px;background:var(--back);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:3px 10px;font-size:13px;line-height:20px;white-space:nowrap}
+#ring{position:absolute;z-index:6;pointer-events:none;border-radius:7px;border:2px solid #f5c542;outline:1.5px solid #111214;opacity:0;left:0;top:0}
+[data-theme=hc] #ring{border-color:var(--acc)}[data-theme=hc] #drop{fill:var(--back);stroke:var(--acc)}[data-theme=hc] #eyes{fill:var(--acc)}
+/* settings */
+#set{position:absolute;z-index:5;left:50%;top:68px;bottom:56px;width:min(920px,calc(100% - 48px));margin-left:calc(min(920px,100% - 48px)/-2);background:var(--back);color:var(--text);border:1px solid var(--line);border-radius:var(--R);display:grid;grid-template-rows:38px minmax(0,1fr);overflow:hidden;visibility:hidden;opacity:0;transform:translateY(14px);transition:transform .4s var(--e),opacity .14s,visibility 0s .14s}
+#set.on{visibility:visible;opacity:1;transform:none;transition:transform .4s var(--e),opacity .16s}
+.cap{display:flex;align-items:center;justify-content:space-between;padding:0 4px 0 14px;font-size:13px;color:var(--soft)}
+#body{display:grid;grid-template-columns:196px minmax(0,1fr);min-height:0}
+#nav{padding:8px 10px;display:flex;flex-direction:column;gap:2px;overflow:auto}
+#nav button{display:flex;align-items:center;gap:12px;min-height:38px;padding:0 12px;border-radius:var(--r);color:var(--soft);white-space:nowrap}#nav button:hover{color:var(--text);background:color-mix(in srgb,var(--back),var(--raised) 60%)}#nav [aria-current]{background:var(--raised);color:var(--text)}[data-theme=hc] #nav [aria-current]{outline:2px solid var(--acc);outline-offset:-2px}
+#pg{overflow:auto;padding:8px 32px 40px 24px;scrollbar-width:thin;user-select:text;-webkit-user-select:text}
+#pg>*{max-width:620px}
+#pg h2{font:600 24px/32px var(--show)}#pg .hd{display:flex;align-items:center;gap:8px;min-height:40px}#pg h3{font:600 16px/22px var(--face);margin-top:32px}#pg h3+.s{margin-top:3px}
+.grp{margin-top:10px}.grp>*+*{border-top:1px solid var(--line)}.grp>.noline,.grp>.chs{border-top:0}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;padding:13px 0}.row>.l{flex:1 1 230px}.row .l .s{margin-top:2px;max-width:58ch}.row>.r{display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-width:100%}
+.tog{display:flex;align-items:center;gap:20px;width:100%;padding:13px 0}.tog>span{flex:1}.tog .s{display:block;margin-top:2px;max-width:58ch}
+.val{display:flex;align-items:center;gap:10px;min-height:34px;padding:5px 12px;border-radius:var(--r);box-shadow:inset 0 0 0 1px var(--line);max-width:100%;overflow-wrap:anywhere}.val:hover{background:var(--raised)}.val svg{color:var(--soft);transition:transform .31s var(--e)}.val[aria-expanded=true] svg{transform:rotate(180deg)}
+.chs{padding:0 0 12px}.ch{position:relative;display:flex;flex-wrap:wrap;gap:0 16px;justify-content:space-between;width:100%;padding:8px 14px 8px 28px;border-radius:var(--r);color:var(--soft)}.ch:hover{background:var(--raised);color:var(--text)}.ch>span:first-child{overflow-wrap:anywhere}.ch[aria-checked=true]{color:var(--text);background:var(--btn)}.ch[aria-checked=true]::before{content:"";position:absolute;left:12px;top:15px;width:7px;height:7px;border-radius:50%;background:var(--mark)}[data-theme=hc] .ch[aria-checked=true]{outline:1px solid #fff}
+.ch.go{padding-left:14px;color:var(--text)}
+.fld{padding:13px 0}.fld label{display:block}.fld .s{margin-top:2px}.box{margin-top:8px;border-radius:var(--r);box-shadow:inset 0 0 0 1px var(--soft);background:var(--back);overflow:hidden}.box:focus-within{box-shadow:inset 0 0 0 2px var(--text)}.box :is(input,textarea){display:block;width:100%;padding:9px 12px;outline:0;resize:none;overflow:hidden;line-height:20px;overflow-wrap:anywhere}.box ::placeholder{color:var(--soft);opacity:1}
+.nt{padding:2px 0 12px;font-size:13px;line-height:18px;color:var(--soft)}.nt.warn{color:var(--acctext)}
+.lev{height:8px;border-radius:4px;background:var(--btn);overflow:hidden;width:150px}.lev b{display:block;height:100%;background:var(--mark);transform-origin:0 0;transform:scaleX(0)}[data-theme=hc] .lev{outline:1px solid #fff}
+.trio{display:flex;gap:10px;align-items:center}.trio .mini{width:30px;height:30px}
+.home{display:flex;align-items:center;gap:16px;width:100%;padding:12px 14px;border-radius:var(--r)}.home:hover{background:var(--btn)}.home svg{color:var(--soft)}.home span{flex:1}.home .s{display:block;overflow-wrap:anywhere}
+kbd{font:600 15px/20px var(--face)}
+[data-dir=deep] #set{width:min(640px,calc(100% - 48px));margin-left:calc(min(640px,100% - 48px)/-2)}
+[data-dir=deep] #desk:not(.narrow) #set{top:88px}[data-dir=deep] #body{grid-template-columns:minmax(0,1fr)}[data-dir=deep] #nav{display:none}[data-dir=deep] #pg{padding:4px 28px 36px}
+[data-dir=deep] .grp{background:var(--raised);border-radius:var(--R);padding:2px 18px}[data-dir=deep] .grp.homes{padding:6px}[data-dir=deep] .grp.homes>*{border:0}[data-dir=deep] .grp .modes{background:var(--back)}[data-dir=deep] .val:hover,[data-dir=deep] .ch:hover{background:var(--btn)}[data-theme=hc][data-dir=deep] .grp{outline:1px solid #fff}[data-dir=deep] .grp .s,[data-dir=deep] .ch{color:var(--soft)}[data-dir=deep] .ch[aria-checked=true],[data-dir=deep] .ch.go{color:var(--text)}
+/* notes under the prototype */
+.notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 40px;padding-block:32px 56px;font-size:15px;line-height:23px}.notes h2{font:600 18px/26px var(--show);margin-bottom:4px}.notes p,.notes li{color:var(--soft);max-width:60ch}.notes strong{color:var(--text);font-weight:600}.notes ol{padding-left:20px}.notes .full{grid-column:1/-1;font-size:14px}
+.still *,.still *::before,.still *::after{transition:none!important;animation:none!important}
+.narrow #mail{left:12px;width:calc(100% - 24px);top:190px;height:236px}.narrow #note{right:12px;left:12px;width:auto;top:440px;height:150px}.narrow .foot .s{display:none}.narrow .it .p{display:none}.narrow .it .n{flex:1}
+.narrow #set,[data-dir=deep] .narrow #set{left:8px;right:8px;width:auto;margin:0;top:60px;bottom:52px}.narrow #body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}[data-dir=deep] .narrow #body{grid-template-rows:minmax(0,1fr)}.narrow #nav{flex-direction:row;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--line)}.narrow #nav svg{display:none}.narrow #nav button{padding:0 9px;min-height:34px}.narrow #pg,[data-dir=deep] .narrow #pg{padding:8px 16px 28px}
+[data-dir=line] .narrow .head:not(.low):has(.btns .btn+.btn){grid-template-columns:48px minmax(0,1fr)}[data-dir=line] .narrow .head:not(.low):has(.btns .btn+.btn) .btns{grid-column:1/-1;justify-content:flex-end;margin-top:12px}
+@media(max-width:760px){.notes{grid-template-columns:minmax(0,1fr)}.strip{gap:6px}h1{width:100%}#desk{height:720px}.wrap{padding:0 12px}}
+</style></head><body>
+<header><div class="wrap"><h1>DeepDive redesign</h1>
+<div class="seg" id="dir" role="group" aria-label="Direction"><button data-v="line">Waterline</button><button data-v="deep">Deep</button></div>
+<div class="seg" id="theme" role="group" aria-label="Theme"><button data-v="dark">Dark</button><button data-v="light">Light</button><button data-v="hc">High contrast</button></div>
+<div class="seg" id="motion" role="group" aria-label="Motion"><button data-v="1">Motion</button><button data-v="0">Reduced</button></div>
+</div></header>
+<main class="wrap">
+<nav class="strip" id="strip" aria-label="Jump to a state"></nav>
+<div id="desk" role="region" aria-label="Prototype on a pretend desktop">
+<svg id="wall" viewBox="0 0 1200 760" preserveAspectRatio="none" aria-hidden="true"><path d="M0 470C240 400 420 520 700 455S1060 400 1200 440V760H0Z" fill="#20313a" opacity=".35"/><path d="M0 590C260 540 520 640 800 575S1080 560 1200 590V760H0Z" fill="#20313a" opacity=".45"/></svg>
+<div class="pw" id="note"><div class="bar">Shopping, Notepad</div><div class="in" id="notet">Bread
+Olive oil</div></div>
+<div class="pw" id="mail"><div class="bar">Mail</div><div class="in"><div class="ln">To: Maria</div><div class="ln">Subject: Friday</div><p style="padding:12px 0 0" id="mailt">Hi Maria, the plan is attached. Friday at ten works for me.</p><span class="bt" id="send">Send</span><span class="bt" id="attach">Attach</span></div></div>
+<section id="set" role="dialog" aria-label="DeepDive settings"><div class="cap"><span>DeepDive settings</span><button class="tap" data-act="closeset" aria-label="Close settings"></button></div><div id="body"><nav id="nav" aria-label="Settings pages"></nav><div id="pg" tabindex="-1"></div></div></section>
+<div id="ring"></div>
+<div id="isl"><svg aria-hidden="true"><path id="shape"/></svg><div id="clip"><svg aria-hidden="true"><path id="sea"/><path id="wl0"/><path id="wl1"/></svg><div id="port"></div></div></div>
+<div id="comp" aria-hidden="true"><svg><path id="drop" d="M0-.6C4-8 15-14 15-26C15-34.28 8.28-41 0-41C-8.28-41-15-34.28-15-26C-15-14-4-8 0-.6Z" fill="#111214" stroke="#f5c542" stroke-width="2"/><g id="eyes" fill="#f5c542"><circle cx="-5" cy="-26" r="2"/><circle cx="5" cy="-26" r="2"/></g></svg><span id="lab"></span></div>
+<div id="task"><button id="tray" aria-haspopup="menu"><span class="mini" id="trayp"></span><span class="n"></span></button><span id="clock"></span></div>
+<div id="menu" role="menu" aria-label="DeepDive"></div>
+</div>
+<div class="sr" id="live" role="status"></div>
+<section class="notes">
+<div><h2>Waterline, recommended</h2><p>Wide and shallow. The line under the words is the water: it ripples with your voice and fills as steps are done. Background jobs are small portholes. Settings keep a list at the side. <strong>It covers the least of your work and is the quickest to read.</strong></p></div>
+<div><h2>Deep</h2><p>A narrow column with a large porthole in the middle. The panel itself fills with water as a job goes on. Background jobs are arcs round the porthole. Settings start with an overview, and each page opens from there. It has more character and covers more of the screen.</p></div>
+<div><h2>To decide</h2><ol><li>Waterline or Deep. Colours can be swapped between them.</li><li>After you speak: check the words first, or start at once.</li><li>Settings: a list at the side, or an overview.</li><li>The words “Wake me by name”, and whether a test is required first.</li></ol></div>
+<p class="full">Try typing: open notepad then type 'milk' · press Send in Mail · open studio · find a file named invoice · how much disk space is left · tell me when the export is finished. Keys: Ctrl+Shift+Space, arrows, Enter, Esc. Files, answers, speech and tests here are samples. This page never opens your microphone.</p>
+</section></main>
+<script>{
+const $=s=>document.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)],root=document.documentElement,desk=$('#desk');
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),clamp=(v,a,b)=>Math.min(b,Math.max(a,v)),PI=Math.PI,cap=s=>s?s[0].toUpperCase()+s.slice(1):s;
+// icons.rs, the same strokes
+const STROKES={mic:'r 5.5 1.5 5 8 2.5 b 3 7.5 3 14.2 13 14.2 13 7.5 l 8 12.5 8 14.5',settings:'l 2 5 8 5 l 12 5 14 5 l 2 11 4 11 l 8 11 14 11 c 10 5 2 c 6 11 2',file:'z 4 1.5 9 1.5 12.5 5 12.5 14.5 4 14.5 l 9 1.5 9 5 12.5 5',folder:'z 1.5 3 6 3 7.5 4.8 14.5 4.8 14.5 13 1.5 13',app:'r 2 2 5 5 1 r 9 2 5 5 1 r 2 9 5 5 1 r 9 9 5 5 1',disk:'r 1.5 4 13 8 2 l 4 9.5 9 9.5 l 12 9.5 12.1 9.5',bolt:'z 9 1.5 3.5 9 8 9 7 14.5 12.5 7 8 7',ask:'z 2 3.5 14 3.5 14 11.5 7 11.5 4 14 4 11.5 2 11.5',search:'c 7 7 4.5 l 10.5 10.5 14 14',tick:'l 3.5 8.5 6.5 11.5 12.5 4.5',close:'l 4 4 12 12 l 12 4 4 12',stop:'r 4 4 8 8 1.5',clock:'c 8 8 6.3 l 8 4.5 8 8 10.5 9.5',chip:'r 4 4 8 8 1.5 l 6.5 4 6.5 1.5 l 9.5 4 9.5 1.5 l 6.5 14.5 6.5 12 l 9.5 14.5 9.5 12 l 4 6.5 1.5 6.5 l 4 9.5 1.5 9.5 l 14.5 6.5 12 6.5 l 14.5 9.5 12 9.5',wave:'l 2 7 2 9 l 5 4.5 5 11.5 l 8 2 8 14 l 11 5 11 11 l 14 7 14 9',screen:'r 1.5 2.5 13 8.5 1.5 l 5.5 14 10.5 14',keyboard:'r 1.5 4 13 8.5 1.5 l 4.5 7 4.6 7 l 8 7 8.1 7 l 11.5 7 11.6 7 l 5 10 11 10',link:'c 4 8 2.3 c 12 8 2.3 l 6.3 8 9.7 8',down:'l 4 6 8 10 12 6',back:'l 10 3.5 5.5 8 10 12.5',next:'l 6 3.5 10.5 8 6 12.5'};
+const icon=n=>`<svg class="i" viewBox="0 0 16 16" aria-hidden="true">${STROKES[n].match(/[a-z][^a-z]*/g).map(p=>{const k=p[0],v=p.slice(1).trim().split(' ').map(Number);if(k==='r')return `<rect x="${v[0]}" y="${v[1]}" width="${v[2]}" height="${v[3]}" rx="${v[4]}"/>`;if(k==='c')return `<circle cx="${v[0]}" cy="${v[1]}" r="${v[2]}"/>`;if(k==='b')return `<path d="M${v[0]} ${v[1]}C${v.slice(2).join(' ')}"/>`;return `<path d="M${v.join(' ')}${k==='z'?'Z':''}"/>`}).join('')}</svg>`;
+// spring.rs. CSS gets the same curve: one critically damped spring, sampled until it is still.
+class Spring{constructor(v=0){this.at=this.to=v;this.v=0}jump(v){this.at=this.to=v;this.v=0}step(dt,p){const g=this.at-this.to,c=this.v+p*g,f=Math.exp(-p*dt);this.at=this.to+(g+c*dt)*f;this.v=(c-p*(g+c*dt))*f;if(Math.abs(this.at-this.to)<.004&&Math.abs(this.v)<.2)this.jump(this.to)}get still(){return this.at===this.to&&!this.v}}
+root.style.setProperty('--e',`linear(${Array.from({length:33},(_,i)=>{const x=i/4;return i===32?1:(1-(1+x)*Math.exp(-x)).toFixed(4)}).join(',')})`);
+let moving=true,raf=0,last=0,now=0;const all=new Set();
+function frame(t){const dt=clamp((t-last)/1000,.001,.05);last=t;now+=dt;let go=false;for(const m of all)if(m.tick(dt))go=true;raf=go?requestAnimationFrame(frame):0}
+function kick(){if(!moving){for(const m of all)m.finish();return}if(!raf){last=performance.now();raf=requestAnimationFrame(frame)}}
+const voice=t=>{const s=Math.sin(t*1.7)>-.55?1:.12;return clamp(s*(.35+.35*Math.sin(t*9)+.2*Math.sin(t*14.3+1)+.1*Math.sin(t*23)),0,1)};
+const hex=h=>{h=h.trim();if(h.length===4)h='#'+[...h.slice(1)].map(c=>c+c).join('');return[1,3,5].map(i=>parseInt(h.slice(i,i+2),16))},mix=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*clamp(t,0,1))),css=c=>`rgb(${c})`;
+let P={};function colours(){const s=getComputedStyle(root);for(const k of['back','line','text','soft','acc','water'])P[k]=hex(s.getPropertyValue('--'+k));P.light=root.dataset.theme==='light'}
+// water.rs
+class Port{constructor(box,host){this.box=box;this.cv=document.createElement('canvas');this.cv.setAttribute('aria-hidden','true');this.cv.style.cssText=`display:block;width:${box}px;height:${box}px`;const k=this.k=Math.max(2,devicePixelRatio||1);this.cv.width=this.cv.height=box*k;this.g=this.cv.getContext('2d');this.want={level:.5};this.level=new Spring(.5);this.warm=new Spring();this.lean=this.swing=this.rough=this.t=0;this.arcs=[];if(host)host.append(this.cv)}
+aim(w){const o=this.want;if(Math.abs(w.level-o.level)>.01||!w.warm!==!o.warm||!w.busy!==!o.busy){this.swing+=(this.lean+this.swing*.1>0?-1:1)*2.6;this.rough=Math.max(this.rough,.7)}this.want=w;this.warm.to=w.warm?1:0;if(!w.voice)this.level.to=w.level}
+finish(){if(this.want.voice)this.level.to=.55;this.level.jump(this.level.to);this.warm.jump(this.warm.to);this.lean=this.swing=this.rough=0}
+tick(dt,v=0){const w=this.want;if(w.voice)this.level.to=clamp(.29+v*.58,0,1);this.level.step(dt,w.voice?16:7);this.warm.step(dt,12);this.t+=dt;const push=w.busy?Math.sin(this.t*3.1)*9:0,n=Math.max(1,Math.ceil(dt/.008)),h=dt/n;for(let i=0;i<n;i++){this.swing+=(push-46*this.lean-3.4*this.swing)*h;this.lean+=this.swing*h}const r=w.busy?.8:w.voice?.3+v:0;this.rough+=(r-this.rough)*(1-Math.exp(-dt*2.4));if(!r&&this.rough<.03&&Math.abs(this.lean)<.006&&Math.abs(this.swing)<.05)this.lean=this.swing=this.rough=0;return !!(w.busy||w.voice||this.lean||this.swing||this.rough||!this.level.still||!this.warm.still)}
+draw(size){if(size<6)return;const g=this.g,c=this.box/2;g.setTransform(this.k,0,0,this.k,0,0);g.clearRect(0,0,this.box,this.box);g.translate(c,c);const water=mix(P.water,P.acc,this.warm.at),wide=Math.max(1.4,size*.062),R=size/2-wide/2-.5,r=R-wide/2-Math.max(1,size*.055);
+g.beginPath();g.arc(0,0,r,0,2*PI);g.fillStyle=css(mix(P.back,P.water,P.light?.09:.11));g.fill();
+const h=r*(-.8+1.52*clamp(this.level.at,0,1)),half=Math.sqrt(Math.max(0,r*r-h*h)),deep=.27*half,st=Math.asin(clamp(h/r,-1,1));g.save();g.rotate(clamp(this.lean,-.5,.5));g.beginPath();g.arc(0,0,r,-st,PI+st);g.closePath();g.fillStyle=css(P.light?water:mix(P.back,water,.7));g.fill();
+g.beginPath();for(let i=0;i<28;i++){const a=2*PI*i/28,w=this.rough*r*.055*(Math.sin(a*2+this.t*6.3)+.6*Math.sin(a*3-this.t*4.7)),x=half*Math.cos(a),y=-h+deep*Math.sin(a)+w*Math.abs(Math.sin(a));i?g.lineTo(x,y):g.moveTo(x,y)}g.closePath();g.fillStyle=css(P.light?mix(water,P.back,.38):water);g.fill();g.restore();
+g.beginPath();g.arc(0,0,R,0,2*PI);g.lineWidth=wide;g.strokeStyle=css(water);g.stroke();g.beginPath();g.arc(0,0,r*.8,PI*1.13,PI*1.4);g.lineWidth=Math.max(1,size*.035);g.strokeStyle=`rgba(255,255,255,${P.light?.75:.5})`;g.stroke();
+if(this.arcs.length){const n=this.arcs.length,gap=n>1?.34:0,rr=size/2+4.5,one=2*PI/n-gap;g.lineWidth=2.6;g.lineCap='round';this.arcs.forEach((v,i)=>{const a=-PI/2+gap/2+i*(one+gap);for(const[to,col]of[[one,mix(P.back,P.soft,.4)],[one*v,P.text]]){g.beginPath();g.arc(0,0,rr,a,a+to);g.strokeStyle=css(col);g.stroke()}})}}}
+// paint.rs, hanging
+function hanging(x,y,w,h,r,f){f=clamp(f,0,h*.45);const c=Math.max(0,Math.min(r,w/2,h-f)),K=.448,e=x+w,b=y+h,n=v=>v.toFixed(2);return `M${n(x-f)} ${y-4}L${n(e+f)} ${y-4}L${n(e+f)} ${y}C${n(e+f*K)} ${y} ${n(e)} ${n(y+f*K)} ${n(e)} ${n(y+f)}L${n(e)} ${n(b-c)}C${n(e)} ${n(b-c*K)} ${n(e-c*K)} ${n(b)} ${n(e-c)} ${n(b)}L${n(x+c)} ${n(b)}C${n(x+c*K)} ${n(b)} ${n(x)} ${n(b-c*K)} ${n(x)} ${n(b-c)}L${n(x)} ${n(y+f)}C${n(x)} ${n(y+f*K)} ${n(x-f*K)} ${y} ${n(x-f)} ${y}Z`}
+// Changes only what differs, so focus, typing and movements under way survive.
+function morph(a,b){const x=[...a.childNodes],y=[...b.childNodes];y.forEach((n,i)=>{const o=x[i];if(!o)a.append(n);else if(o.nodeType!==n.nodeType||o.nodeName!==n.nodeName||(o.nodeType===1&&(o.dataset?.k!==n.dataset?.k||o.id!==n.id)))o.replaceWith(n);else if(n.nodeType===3){if(o.data!==n.data)o.data=n.data}else{for(const{name}of[...o.attributes])if(!n.hasAttribute(name)&&name!=='style'&&name!=='data-own')o.removeAttribute(name);for(const{name,value}of n.attributes)if(o.getAttribute(name)!==value&&name!=='value')o.setAttribute(name,value);if(o.nodeName!=='TEXTAREA'&&!o.dataset.own)morph(o,n)}});x.slice(y.length).forEach(n=>n.remove())}
+const put=(host,html)=>{const t=document.createElement('div');t.innerHTML=html;morph(host,t);after(host)};
+
+// ---- what the app knows
+const LONG='nvidia/nemotron-3.5-super-vl:free';
+const C={plan:'or',choose:'small',spare:'small',cloud:false,talk:false,speaker:'Fits the moment',rate:0,wake:false,name:'Deep Dive',lang:'English (United States)',mic:'Default microphone',stt:'Small speech model',speak:'check',never:'',ask:'outlook',only:'',place:'Centre',follow:true,companion:true,motion:true,keys:'Ctrl Shift Space',api:false,port:'9932',jarvis:'',days:14,start:'Preview',
+models:[{id:'small',kind:'Small model',model:'',here:true,what:'Small and private, on this computer'},{id:'or',kind:'OpenRouter',model:LONG,here:false,key:true},{id:'ol',kind:'Ollama',model:'gpt-oss:20b',here:true}]};
+const HOST={OpenRouter:'openrouter.ai',Anthropic:'anthropic.com','OpenAI or similar':'openai.com','Hugging Face':'huggingface.co'};
+const OFFERS={OpenRouter:[[LONG,'free'],['nvidia/nemotron-3.5-nano:free','free'],['meta-llama/llama-3.3-70b-instruct:free','free'],['anthropic/claude-haiku-5.5',''],['moonshotai/kimi-k3.2-flash',''],['qwen/qwen3-embedding-8b','cannot write']],Anthropic:[['claude-haiku-5-5',''],['claude-sonnet-5-6',''],['claude-opus-5-6','']],Ollama:[['gpt-oss:20b',''],['qwen3:8b','']]};
+const S={view:'rest',near:false,mode:'Preview',req:'',step:0,steps:[],jobs:[],typed:'',pick:0,recent:['open notepad then type \'milk\''],behind:false,hint:'',words:[],heard:'',reply:'',rows:[],title:'',detail:'',undo:[],asked:null,armed:true,seen:'',
+past:[['Open Downloads','10 minutes ago','Done'],['Press Save in Notepad','Yesterday','Preview only'],['How much disk space is left','Yesterday','Answered']]};
+const JOBS=[['Tell me when the export is finished','Watching Photos',.62],['Find a file named invoice','Looking on disk D:',.35],['Copy the photos to Backup','Step 2 of 4. Copy June',.45],['Tell me when Maria answers','Watching Mail',.2],['Tell me when the download is done','Watching the browser',.8]];
+const jobsN=n=>{S.jobs=JOBS.slice(0,n).map((j,i)=>({id:i,name:j[0],step:j[1],lv:j[2]}))};
+let T=[];const later=(f,ms)=>{const t=setTimeout(f,ms);T.push(t)},clear=()=>{T.forEach(clearTimeout);T=[]};
+const deep=()=>root.dataset.dir==='deep',btn=(t,act,c='',x='')=>`<button class="btn ${c}" data-k="${act}" data-act="${act}" ${x}>${t}</button>`,tap=(i,act,n,c='')=>`<button class="tap ${c}" data-act="${act}" aria-label="${n}">${icon(i)}</button>`;
+const MODES={Preview:['shows it, changes nothing','Shows what it would do and changes nothing'],Guide:['points, you press','Points at the control and leaves it to you'],Live:['really does it','Really does it. Press Esc twice to stop']};
+const picker=(set,list,on,label)=>`<div class="modes" role="radiogroup" aria-label="${label}" data-on="${on}"><i></i>${list.map(m=>`<button role="radio" aria-checked="${m===on}" tabindex="${m===on?0:-1}" data-act="${set}" data-v="${m}">${m}</button>`).join('')}</div>`;
+const sw=(act,on,name)=>`<button class="sw" role="switch" aria-checked="${on}" data-act="${act}"><u></u><span>${name}</span></button>`;
+const minis=()=>{const n=S.jobs.length;return n&&!deep()?`<span class="minis" aria-hidden="true">${S.jobs.slice(0,3).map(j=>`<span class="mini" data-mini="${j.lv}"></span>`).join('')}${n>3?`<span class="s">+${n-3}</span>`:''}</span>`:''};
+const wakeMark=()=>C.wake?`<span class="micon" title="Listening for ${esc(C.name)}">${icon('mic')}</span>`:'';
+const head=(words,btns='',low)=>`<div class="head ${low?'low':''}"><i class="ps"></i><div class="w">${words}</div>${btns}</div>`,line=(tall)=>`<div class="wl ${tall?'tall':''}"></div>`;
+const buttons=(a,pair)=>`<div class="btns ${pair?'pair':''}">${a.join('')}</div>`;
+const foot=()=>`<div class="foot">${picker('mode',Object.keys(MODES),S.mode,'Mode')}<span class="s">${MODES[S.mode][0]}</span>${sw('behind',S.behind,'In the background')}${tap('settings','settings','Settings')}</div>`;
+const rowsHtml=(rows,num)=>`<div class="list" role="listbox" aria-label="Suggestions">${rows.map((r,i)=>`<button class="it ${S.pick===i?'on':''}" role="option" aria-selected="${S.pick===i}" tabindex="-1" data-act="row" data-v="${i}">${icon(r.i)}<span class="n">${esc(r.n)}</span><span class="p s">${esc(r.p||'')}</span><span class="e s ${num?'num':''}">${num?i+1:r.e}</span></button>`).join('')}</div>`;
+
+// pick.rs, shortened
+const QUICK=[['How much disk space is left','storage free drive','disk'],['What is using the most memory','ram slow','disk'],['Take a screenshot','snip capture picture','bolt'],['Turn the volume up','sound louder','bolt'],['Mute the sound','volume off silent','bolt'],['Pause the music','play media song','bolt'],['Open Downloads','folder','folder'],['Open Wi-Fi settings','wifi internet network','settings'],['Open Bluetooth settings','headphones','settings']];
+const HITS=[['Notepad','','app'],['Mail','','app'],['Android Studio','','app'],['Visual Studio','','app'],['Spotify','','app'],['plan.txt','Documents','file'],['invoice March.pdf','Documents, Bills','file'],['invoice April.pdf','Downloads','file'],['Invoices','Documents','folder']];
+const VERB=/^(open|launch|start|close|click|press|type|write|save|scroll|go|switch|show|find|search|turn|set|play|pause|stop|mute|undo|what|why|how|who|when|where|which|is|are|tell|send|delete|copy|move|book)\b/i,QUES=/^(what|what's|why|how|who|when|where|which|is|are|explain)\b/i;
+function suggest(t){t=t.trim();const q=QUICK.map(([n,k,i])=>({i,n,k,p:'Your computer',e:/^(How|Wh)/.test(n)?'Answer':'Do it',run:n}));if(!t)return[...S.recent.slice(0,2).map(n=>({i:'clock',n,p:'Asked before',e:'Again',run:n})),...q].slice(0,3);
+const parts=t.toLowerCase().split(/\s+/),fit=n=>parts.every(p=>n.toLowerCase().split(/\W+/).some(w=>w.startsWith(p))),whole=VERB.test(t)||parts.length>2,ask=QUES.test(t),does={i:ask?'ask':'bolt',n:t,p:ask?'':'DeepDive works out the steps',e:ask?'Ask':'Do it',run:t};
+const found=[...HITS.filter(h=>h[2]==='app'&&fit(h[0])).slice(0,2).map(h=>({i:'app',n:h[0],e:'Open',run:'open '+h[0]})),...q.filter(x=>fit(x.n+' '+x.k)).slice(0,2),...HITS.filter(h=>h[2]!=='app'&&fit(h[0])).map(h=>({i:h[2],n:h[0],p:h[1],e:h[2]==='file'?'Open':'Show in folder',run:'open '+h[0]}))].slice(0,whole?3:4);
+const out=whole?[does,...found]:found.length?[...found,does]:[does];if(!whole)out.push({i:'ask',n:'Ask about '+t,e:'Ask',run:'tell me about '+t});return[...out.slice(0,5),{i:'search',n:'Search Google for '+t,e:'Search',run:'google '+t}]}
+
+// ---- every view of the island
+const waters={rest:{level:.5},typing:{level:.5},jobs:{level:.5},listening:{level:.3,warm:1,voice:1},heard:{level:.8,warm:1},thinking:{level:.5,busy:1},asking:{level:.8,warm:1},which:{level:.6,warm:1},reply:{level:1},disks:{level:1},done:{level:1},problem:{level:.12}};
+const prog=()=>S.steps.length?(S.step+.5)/S.steps.length:.5,waterOf=()=>S.view==='working'?{level:prog(),busy:1}:waters[S.view];
+function view(){const D=deep(),W=(a,b=372)=>D?b:a,v=S.view,near=S.near;
+if(v==='rest'&&!near){const j=S.jobs.length;return{key:'rest',w:0,pill:1,first:'.hit',html:`<button class="hit" data-act="open" aria-label="DeepDive, ${S.mode} mode${j?`, ${j} in the background`:''}${C.wake?', listening for its name':''}. Open to type a request" style="${D?`padding:${j?'13px 24px 15px':'8px 20px 11px'};flex-direction:column;gap:4px`:'padding:5px 20px 7px;gap:10px'}"><i class="ps" style="width:${D?44:30}px;height:${D?44:30}px"></i>${minis()}${wakeMark()}</button>`}}
+if(v==='rest')return{key:'near',w:W(S.jobs.length?460:400,300),pill:1,first:'.hit',html:`<div class="one" style="position:relative"><i class="ps"></i><button class="g hit" data-act="open">Ask, or say what to do</button>${D?`<div class="btns" style="align-items:center">${S.jobs.length?btn(S.jobs.length+' in the background','jobs','quiet'):''}<span class="s ${S.mode==='Live'?'warn':''}">${S.mode}</span>${tap('mic','speak','Speak a request')}</div>`:`${S.jobs.length?`<button data-act="jobs" class="tap" style="width:auto;padding:0 6px" aria-label="${S.jobs.length} in the background">${minis()}</button>`:''}<span class="s ${S.mode==='Live'?'warn':''}">${S.mode}</span>${tap('mic','speak','Speak a request')}`}</div>`};
+if(v==='typing')return{key:'typing',w:W(600),first:'#ask',html:`<div class="head" style="${D?'':'grid-template-columns:48px minmax(0,1fr)'}"><i class="ps"></i><div class="w"><div class="askrow"><textarea id="ask" rows="1" placeholder="Ask, or say what to do" aria-label="Ask, or say what to do" spellcheck="false">${esc(S.typed)}</textarea>${tap('mic','speak','Speak a request')}</div>${S.hint?`<p class="s">${S.hint}</p>`:''}</div></div>${line()}${rowsHtml(suggest(S.typed))}${foot()}`};
+if(v==='listening')return{key:'listening',w:W(560),first:'[data-act=said]',html:head(`<p class="s">Listening${S.woken?', you said '+esc(C.name):''}</p><p class="words">${S.words.map(w=>`<span class="${w[1]?'':'d'}">${esc(w[0])}</span>`).join(' ')||'<span class="d">Say what you want, then pause</span>'}</p>`,buttons([btn('Cancel','cancel'),btn('Done','said')],1))+line(1)};
+if(v==='heard')return{key:'heard',w:W(560),first:'#said',html:`<div class="head low"><i class="ps"></i><div class="w"><textarea id="said" rows="1" aria-label="What you said" spellcheck="false">${esc(S.heard)}</textarea><p class="s">Fix it if needed, then press Enter</p></div>${buttons([btn('Cancel','cancel','quiet'),btn('Speak again','speak'),btn('Start','start','main')][D?'reverse':'slice']())}</div>`};
+if(v==='thinking')return near||D?{key:'think',w:W(480),first:'[data-act=stop]',html:head(`<p class="t">Working out what to do</p><p class="d">${esc(S.req)}</p>`,buttons([btn('Stop','stop')]))+line()}:{key:'think1',w:320,pill:1,first:'[data-act=stop]',html:`<div class="one"><i class="ps"></i><span class="g">Working out what to do</span>${tap('stop','stop','Stop')}</div>`};
+if(v==='working'){const n=S.steps.length;return{key:'work',w:W(560),first:'[data-act=stop]',html:head(`<p class="t">${esc(cap(S.req))}</p><p class="d">${n>1?`Step ${S.step+1} of ${n}, `:''}${n>1?'':'In '}${n>1?'in ':''}${S.steps[S.step].app}${S.mode==='Live'?'. Press Esc twice to stop':''}</p>`,buttons([btn('Stop','stop')]))+line()+(n>1?`<div class="list">${S.steps.map((s,i)=>`<div class="step ${i<S.step?'ok':i===S.step?'now':'next'}"><u>${i<S.step?icon('tick'):''}</u><span>${esc(s.t)}</span></div>`).join('')}</div>`:'')}}
+if(v==='asking')return{key:'ask',w:W(480),first:'[data-act=no]',html:head(`<p class="t">${esc(S.asked.q)}</p><p class="d">${esc(S.asked.why)}</p><p class="s">${C.keys} lets you answer with the keyboard</p>`,buttons([btn('Don\u2019t','no','',S.armed?'':'disabled'),btn('Go ahead','yes','main',S.armed?'':'disabled')],1),1)};
+if(v==='which')return{key:'which',w:W(560),first:'.it',html:head(`<p class="t">${esc(S.title)}</p><p class="d">Click it, or say \u201cthe second one\u201d</p>`,buttons([btn('Speak','speak'),btn('Close','close')],1))+line()+rowsHtml(S.rows,1)};
+if(v==='reply')return{key:'reply',w:W(560),first:'[data-act=close]',html:head(`<p class="d">${esc(cap(S.req))}</p><p class="${S.reply.length<90?'t':''}">${esc(S.reply)}</p>`,buttons([btn('Speak','speak'),btn('Type','open'),btn('Close','close')],1),1)};
+if(v==='disks')return{key:'disks',w:W(560),first:'[data-act=close]',html:head(`<p class="d">${esc(cap(S.req))}</p><p class="t">Space on your disks</p>`,buttons([btn('Speak','speak'),btn('Type','open'),btn('Close','close')],1))+line()+`<div class="list">${[['C:',.89,'27 GB of 237 GB free'],['D:',.56,'413 GB of 932 GB free']].map(d=>`<div class="disk"><span>${d[0]}</span><i><b style="width:${d[1]*100}%"></b></i><span class="d">${d[2]}</span></div>`).join('')}</div>`};
+if(v==='done'){const b=[];if(S.undo.length)b.push(btn(S.undo.length>1?`Undo ${S.undo.length} steps`:'Undo','undo'));if(S.redo)b.push(btn('Close','close'),btn('Do it','doit','main'));else b.push(btn('Close','close'));
+if(!D&&!near&&b.length<2)return{key:'done1',w:320,pill:1,first:'[data-act=close]',html:`<div class="one"><i class="ps"></i>${icon('tick')}<span class="g">${esc(S.title)}</span>${tap('close','close','Close')}</div>`};
+return{key:'done',w:W(520),first:'[data-act=close]',html:head(`<p class="t">${esc(S.title)}</p><p class="d">${esc(S.detail)}</p>`,buttons(b,1))}}
+if(v==='problem')return{key:'problem',w:W(520),first:'[data-act=close]',html:head(`<p class="t">${esc(S.title)}</p><p class="d">${esc(cap(S.req))}</p>`,buttons([btn('Type','open'),btn('Close','close')],1))};
+return{key:'jobs',w:W(560),first:'[data-act=close]',html:head(`<p class="t">In the background</p><p class="d">${S.jobs.length?'These go on while you work':'Nothing is running'}</p>`,buttons([btn('Close','close')]))+line()+(S.jobs.length?`<div class="list">${S.jobs.map(j=>`<div class="jobr" data-k="j${j.id}"><span class="mini" data-mini="${j.lv}"></span><div><p class="n">${esc(j.name)}</p><p class="s">${esc(j.step)}</p></div>${btn('Stop','stopjob','',`data-v="${j.id}" aria-label="Stop ${esc(j.name)}"`)}</div>`).join('')}</div>`:'')}}
+
+const small=new Map();// canvases for the small portholes, by host
+function after(host){for(const e of $$('[data-mini]',host)){let p=small.get(e);const v=+e.dataset.mini;if(!p){e.dataset.own=1;p=new Port(e.offsetWidth||18,e);p.level.jump(v);p.want={level:v};small.set(e,p);p.draw(p.box)}else p.aim({level:v,warm:e.dataset.warm==='1',busy:e.dataset.busy==='1'})}for(const e of small.keys())if(!e.isConnected)small.delete(e);
+for(const m of $$('.modes',host)){const b=m.querySelector('[aria-checked=true]'),i=m.firstElementChild;if(b&&b.offsetWidth){const fresh=!i.style.width;if(fresh)i.style.transition='none';i.style.width=b.offsetWidth+'px';i.style.transform=`translateX(${b.offsetLeft}px)`;if(fresh){i.offsetWidth;i.style.transition=''}}else if(!b)i.style.width='0'}
+for(const t of $$('textarea',host)){t.style.height='0';t.style.height=t.scrollHeight+'px'}kick()}
+all.add({tick(dt){let go=false;for(const[e,p]of small)if(e.isConnected){if(p.tick(dt))go=true;p.draw(p.box)}return go},finish(){for(const p of small.values()){p.finish();p.draw(p.box)}}});
+
+const isl={s:Object.fromEntries('w h r f x y d wy wa pg sl sa am'.split(' ').map(k=>[k,new Spring()])),port:new Port(110,$('#port')),lay:null,key:'',place:.5,first:true,
+aim(){const V=view(),D=deep(),s=this.s,p=this.place={Left:0,Centre:.5,Right:1}[C.place],room=desk.clientWidth;$('#isl').style.left=(p===0?28:p===1?room-28:room/2)+'px';
+const w=V.w?Math.min(V.w,room-(p===.5?40:56)):0;let L=this.lay;if(!L||this.key!==V.key){if(L){L.classList.remove('on');L.inert=true;L.removeAttribute('id');const o=L;for(const e of $$('[id]',o))e.removeAttribute('id');setTimeout(()=>o.remove(),moving?110:0)}L=this.lay=document.createElement('div');L.className='lay';$('#clip').append(L);this.key=V.key;L.offsetWidth;L.classList.add('on');this.fresh=true}
+L.style.width=w?w+'px':'max-content';put(L,V.html);const W=w||L.offsetWidth;L.style.left=1000-W*p+'px';const H=L.offsetHeight,o=L.getBoundingClientRect(),q=L.querySelector('.ps').getBoundingClientRect();
+s.w.to=W;s.h.to=H;s.r.to=V.pill&&!D?18:D?28:20;s.f.to=V.pill?18:12;s.x.to=-W*p+q.left-o.left+q.width/2;s.y.to=q.top-o.top+q.height/2;s.d.to=q.width;
+const wl=L.querySelector('.wl'),wr=wl&&wl.offsetHeight?wl.getBoundingClientRect():null;s.wa.to=wr?1:0;if(wr){s.wy.to=wr.top-o.top+wr.height/2;if(s.wa.at<.05)s.wy.jump(s.wy.to)}s.am.to=S.view==='listening'?1:S.view==='thinking'?.16:S.view==='working'?.08:0;
+s.pg.to=S.view==='working'?(S.step+.6)/S.steps.length:S.view==='listening'?1:0;const wt=waterOf();const li=L.querySelector('.list'),lt=li?li.getBoundingClientRect().top-o.top:0;s.sl.to=V.pill?0:wt.voice?.42:li&&S.view!=='working'?1-(lt-5)/H:clamp(wt.level,.1,1)*.92;s.sa.to=D&&!V.pill?1:0;$('#sea').style.fill=D&&wt.warm?'var(--tint)':'';
+this.port.aim(wt);this.port.arcs=D&&V.pill&&S.view==='rest'?S.jobs.map(j=>j.lv):[];$('#tray').classList.toggle('q',S.view==='asking');$('#tray').setAttribute('aria-label',`DeepDive, ${S.mode.toLowerCase()} mode${S.view==='asking'?', waiting for your answer':S.jobs.length?`, ${S.jobs.length} in the background`:''}`);
+if(this.first){this.first=false;this.finish()}
+if(this.fresh){this.fresh=false;const say=L.querySelector('.t,.words,.one .g');if(!V.key.startsWith('rest')&&V.key!=='near')$('#live').textContent=say?say.textContent:'';if(S.focus||V.first==='#ask'&&S.focus!==0){L.querySelector(V.first)?.focus({preventScroll:true});const a=document.activeElement;if(a?.setSelectionRange)a.setSelectionRange(a.value.length,a.value.length)}}strip();kick()},
+finish(){for(const k in this.s)this.s[k].jump(this.s[k].to);this.port.finish();this.draw()},
+tick(dt){const s=this.s,v=S.view==='listening'?voice(now):0;let go=S.view==='listening'||S.view==='thinking'||S.view==='working';for(const k in s){s[k].step(dt,k==='sl'||k==='pg'?8:k==='am'?10:21);go||=!s[k].still}if(this.port.tick(dt,v))go=true;this.draw(v);return go},
+draw(v=.4){const s=this.s,w=s.w.at,h=s.h.at,x=-w*this.place,d=hanging(x,0,w,h,s.r.at,s.f.at);$('#shape').setAttribute('d',d);$('#clip').style.clipPath=`path("${hanging(1000+x,0,w,h,s.r.at,s.f.at)}")`;$('#port').style.transform=`translate(${s.x.at-55}px,${s.y.at-55}px)`;this.port.draw(s.d.at);
+const wave=(from,to,y,amp,fade)=>{let p='';for(let i=0;i<=60;i++){const u=i/60,X=from+(to-from)*u,e=fade?Math.sin(PI*clamp((X-x)/w,0,1)):1;p+=`${i?'L':'M'}${X.toFixed(1)} ${(y+amp*e*(Math.sin(X*.045+now*7)+.55*Math.sin(X*.083-now*5.2))).toFixed(2)}`}return p};
+const amp=s.am.at*(S.view==='listening'?2+v*13:6),y=s.wy.at,on=s.wa.at*(1-s.sa.at);$('#wl0').style.opacity=on;$('#wl1').style.opacity=on*clamp(s.pg.at*20,0,1);if(on>.01){$('#wl0').setAttribute('d',wave(x-14,x+w+14,y,amp,1));$('#wl1').setAttribute('d',wave(x,x+w*clamp(s.pg.at,0,1),y,amp,1))}
+const sea=$('#sea');sea.style.opacity=clamp(s.sa.at,0,1);if(s.sa.at>.01)sea.setAttribute('d',wave(x-14,x+w+14,h*(1-s.sl.at),this.port.rough*(S.view==='listening'?3+v*8:3),0)+`L${x+w+14} ${h+4}L${x-14} ${h+4}Z`)}};
+all.add(isl);
+
+// ---- companion.rs
+const comp={x:new Spring(),y:new Spring(),t:new Spring(),a:new Spring(),q:new Spring(),ra:new Spring(),
+go(el,label){if(!C.companion||!el)return;const d=desk.getBoundingClientRect(),r=el.getBoundingClientRect(),x=r.left-d.left+r.width/2,top=r.top-d.top,up=top<70;if(this.a.at<.02){this.x.jump(isl.s.x.at+$('#isl').offsetLeft);this.y.jump(30);this.t.jump(0)}this.x.to=x;this.y.to=up?r.bottom-d.top+7:top-7;this.t.to=up?1:0;this.a.to=1;$('#lab').textContent=label;$('#lab').style.display=label?'':'none';const wide=label?$('#lab').offsetWidth:0;$('#lab').style.left=x+25+wide+6>d.width?-25-wide+'px':'25px';this.ring=[r.left-d.left-5,top-5,r.width+10,r.height+10];this.ra.jump(0);const g=$('#ring').style;g.width=this.ring[2]+'px';g.height=this.ring[3]+'px';kick()},
+press(){this.q.v=14;kick()},leave(){this.a.to=0;this.ra.to=0;kick()},finish(){for(const k of['x','y','t','a'])this[k].jump(this[k].to);this.q.jump(0);this.ra.jump(this.a.at);this.draw()},
+tick(dt){this.x.step(dt,13);this.y.step(dt,18);this.t.step(dt,16);this.a.step(dt,this.a.to?26:16);this.q.step(dt,16);if(this.a.to&&Math.hypot(this.x.at-this.x.to,this.y.at-this.y.to)<60)this.ra.to=1;this.ra.step(dt,24);this.draw();return !['x','y','t','a','q','ra'].every(k=>this[k].still)},
+draw(){const e=$('#comp').style,a=clamp(this.a.at,0,1),q=clamp(this.q.at,0,1),lean=clamp(this.x.v*.00022,-.4,.4),turn=clamp(this.t.at,0,1)*180;e.opacity=a;e.transform=`translate(${this.x.at}px,${this.y.at}px)`;$('#comp svg').style.transform=`rotate(${turn+lean*57}deg) scale(${1+.1*q},${1-.2*q})`;$('#eyes').style.transform=`translateX(${clamp(this.x.v*.002,-3,3)}px)`;$('#lab').style.transform=`translateY(${52*clamp(this.t.at,0,1)}px)`;$('#lab').style.opacity=clamp(1-(Math.hypot(this.x.v,this.y.v)-150)/450,0,1);if(this.ring){const g=$('#ring').style;g.opacity=clamp(this.ra.at,0,1);g.transform=`translate(${this.ring[0]}px,${this.ring[1]}px) scale(${1+.05*(1-this.ra.at)})`}}};
+all.add(comp);
+
+// ---- what a request does here
+const go=(v,o={})=>{Object.assign(S,o);S.view=v;isl.aim()};
+const TARGET={Notepad:'#note',Mail:'#mail'};
+function plan(text){const steps=[];let app='';for(let c of text.split(/\s*(?:,|\bthen\b|\band\b(?= (?:open|type|press|click|save|write|go|show|play|turn)))\s*/i).filter(Boolean)){c=c.trim();let m;
+if(m=c.match(/^(?:open|launch|start)\s+(.+)/i)){const n=HITS.find(h=>h[0].toLowerCase()===m[1].toLowerCase());app=n?n[0]:cap(m[1]);steps.push({t:'Open '+app,done:'Opened '+app,app,el:TARGET[app],undo:0})}
+else if(m=c.match(/^(?:type|write)\s+['"\u201c]?(.+?)['"\u201d]?(?:\s+in\s+(\w+))?$/i)){app=m[2]?cap(m[2]):app||'Notepad';const words=m[1];steps.push({t:`Type \u201c${words}\u201d`,done:`Typed \u201c${words}\u201d in ${app}`,app,el:'#notet',act(){const e=$('#notet'),b=e.textContent;e.textContent=b+'\n'+words;return()=>e.textContent=b}})}
+else if(m=c.match(/^(?:press|click|send)\s*(.*)/i)){let n=/^send/i.test(c)?'Send':cap((m[1]||'').replace(/^the /i,'').replace(/ in \w+$/i,''));if(/send/i.test(n)){app='Mail';steps.push({t:'Press Send',done:'Pressed Send in Mail',app,el:'#send',ask:{q:'Press Send in Mail?',why:'Sending cannot be undone'},act(){$('#send').textContent='Sent';return null}})}else if(/attach/i.test(n))steps.push({t:'Press Attach',done:'Pressed Attach in Mail',app:'Mail',el:'#attach',act(){return null}});else return{none:n}}
+else steps.push({t:cap(c),done:cap(c),app:app||'Windows',act:/volume|mute|music/i.test(c)?()=>()=>{}:()=>null})}return{steps}}
+function note(r){S.past.unshift([cap(S.req),'Just now',r]);S.past.length=Math.min(S.past.length,8);if(setOpen)page()}
+function run(text,mode=S.mode){text=text.trim();if(!text)return;clear();comp.leave();S.recent=[text,...S.recent.filter(r=>r!==text)].slice(0,4);const low=text.toLowerCase();Object.assign(S,{req:text,typed:'',hint:'',undo:[],redo:false,woken:false,pick:0});
+if(/^undo/.test(low))return undoAll();
+if(S.behind||/^tell me when|in the background$/.test(low)){S.behind=false;const id=Date.now();S.jobs.push({id,name:cap(text),step:/^tell me when/.test(low)?'Watching':'Working out what to do',lv:.15});return go('rest',{near:false})}
+go('thinking');later(()=>{
+if(/disk|space/.test(low))return note('Answered'),go('disks');
+if(/^open (the )?studio$/.test(low))return go('which',{title:'Which one do you mean?',pick:-1,rows:[{i:'app',n:'Android Studio',run:'open Android Studio'},{i:'app',n:'Visual Studio',run:'open Visual Studio'}]});
+if(/^find/.test(low)){const n=low.replace(/^find (a |the |my )?(file |files )?(named |called )?/,'').replace(/ and show.*/,'');const r=HITS.filter(h=>h[2]!=='app'&&h[0].toLowerCase().includes(n));return r.length?go('which',{title:`Found ${r.length} with \u201c${n}\u201d in the name`,pick:-1,rows:r.map(h=>({i:h[2],n:h[0],p:h[1],run:'open '+h[0]}))}):go('problem',{title:`No file with \u201c${n}\u201d in its name`})}
+if(/^(google|search)/.test(low))return go('asking',{asked:{q:'Search Google for this?',why:'Your words are sent to Google',then(){note('Done');go('done',{title:'Opened the search in your browser',detail:cap(text)})}}}),arm();
+if(/^book/.test(low))return note('Not done'),go('problem',{title:'A whole task needs a larger model. Choose one under Settings, Models'});
+if(QUES.test(text)||/^tell me about/.test(low))return note('Answered'),go('reply',{reply:/fastmcp/.test(low)?'FastMCP is a Python library for writing MCP servers, which give AI programs tools to use. A small model wrote this, so check it if it matters.':/memory/.test(low)?'Photos uses the most: 1.2 GB of memory.':'This is only a design, so it has no answer to that.'});
+const p=plan(text);if(p.none)return note('Not done'),go('problem',{title:`Nothing on screen is called \u201c${p.none}\u201d`});S.steps=p.steps;S.step=0;S.runmode=mode;if(mode==='Preview'){note('Preview only');const n=p.steps.length;return go('done',{title:n>1?`Would do ${n} steps: ${p.steps.map(s=>s.t.toLowerCase()).join(', ')}`:'Would '+p.steps[0].t[0].toLowerCase()+p.steps[0].t.slice(1),detail:'Preview only. Nothing was changed',redo:true})}work()},1200)}
+function work(){const s=S.steps[S.step],G=S.runmode==='Guide';go('working');const el=s.el&&$(s.el);if(s.el==='#note'||s.el==='#notet')$('#note').style.zIndex=2;else if(s.el)$('#note').style.zIndex='';comp.go(el,G?(s.t+', it is yours'):s.t);
+later(()=>{if(G){note('Guided');later(()=>comp.leave(),4200);return go('done',{title:s.t,detail:S.steps.length>1?'Do this one, then ask for the next':'The last step is yours'})}
+const act=()=>{comp.press();const u=s.act&&s.act();if(u)S.undo.unshift(u);if(S.step+1<S.steps.length){S.step++;later(work,500)}else later(()=>{comp.leave();note('Done');go('done',{title:s.done,detail:cap(S.req)})},700)};
+if(s.ask){go('asking',{asked:{...s.ask,then(){go('working');later(act,300)}}});arm()}else act()},1500)}
+function arm(){S.armed=false;isl.aim();later(()=>{S.armed=true;isl.aim();if(S.focus!==0)isl.lay.querySelector('[data-act=no]')?.focus({preventScroll:true})},500)}
+function undoAll(){clear();comp.leave();const n=S.undo.length;S.undo.forEach(u=>u());S.undo=[];go('done',n?{title:n>1?`Put back ${n} steps`:'Put it back',detail:'',redo:false}:{title:'There is nothing to undo',detail:'',redo:false})}
+const SAID=[[['open','Open'],['note pad','Notepad'],['then','then'],['type','type'],['read shoes','red shoes']],[['how much','How much'],['disc','disk'],['space','space'],['is left','is left']],[['press','Press'],['send','Send'],['in','in'],['male','Mail']]];let turn=0;
+function speak(woken){clear();comp.leave();S.woken=woken;S.words=[];const say=S.say=SAID[turn++%SAID.length];go('listening');let at=700;say.forEach(([a,b],i)=>{later(()=>{S.words=[...S.words,[a,0]];isl.aim()},at);later(()=>{S.words=S.words.map((w,k)=>k===i?[b,1]:w);isl.aim()},at+650);at+=300+a.length*24});later(said,at+1400)}
+function said(){const n=S.words.length;if(!n)return go('problem',{title:'I did not catch that. Please say it again',req:''});clear();S.heard=S.say.slice(0,n).map(w=>w[1]).join(' ');if(C.speak==='check')go('heard');else run(S.heard)}
+function shut(){clear();comp.leave();Object.assign(S,{near:false,typed:'',hint:'',pick:0,woken:false});go('rest')}
+
+// ---- settings
+let setOpen=false,pageAt='Models',open='',sub=null,trial=null,msg='';
+const PAGES=[['Models','chip'],['Voice','wave'],['Apps','app'],['Look','screen'],['Shortcut','keyboard'],['Connections','link'],['History','clock']];
+const SPEAKERS=[['Fits the moment','changes with what is said'],['Soothing','Grace'],['Gentle','Serena'],['Hushed','Iris'],['Newsreader','Martha'],['Serious','Eleanor'],['Grandmotherly','Edith'],['Windows\u2019 own voice','']];
+const name=m=>m.model||m.kind,where=m=>m.here?'on this computer':'sent to '+HOST[m.kind],byId=i=>C.models.find(m=>m.id===i);
+const row=(n,h,e='')=>`<div class="row"><div class="l"><p>${n}</p>${h?`<p class="s">${h}</p>`:''}</div>${e?`<div class="r">${e}</div>`:''}</div>`;
+const tog=(k,n,h='')=>`<button class="tog" role="switch" aria-checked="${C[k]}" data-act="tog" data-v="${k}"><span>${n}${h?`<span class="s">${h}</span>`:''}</span><u></u></button>`;
+const val=(k,now,label)=>`<button class="val" data-act="expand" data-v="${k}" aria-expanded="${open===k}" aria-label="${esc(label+', '+now)}"><span>${esc(now)}</span>${icon('down')}</button>`;
+const ch=(k,v,n,r,on)=>`<button class="ch" role="radio" aria-checked="${on}" data-act="choose" data-v="${esc(k+'|'+v)}"><span>${esc(n)}</span><span class="s">${esc(r||'')}</span></button>`;
+const chs=(k,list)=>open===k?`<div class="chs" role="radiogroup" data-k="ch${k}">${list}</div>`:'';
+const fld=(id,n,h,hint,v,type)=>`<div class="fld"><label for="f-${id}">${n}</label>${h?`<p class="s" id="h-${id}">${h}</p>`:''}<div class="box">${type==='password'?`<input id="f-${id}" type="password" autocomplete="off" placeholder="${esc(hint)}" ${h?`aria-describedby="h-${id}"`:''}>`:`<textarea id="f-${id}" rows="1" spellcheck="false" placeholder="${esc(hint)}" ${h?`aria-describedby="h-${id}"`:''}>${esc(v)}</textarea>`}</div></div>`;
+const nt=(s,w)=>`<p class="nt noline ${w?'warn':''}">${s}</p>`,step=(k,v)=>`${btn('Less','less','',`data-v="${k}" aria-label="Less"`)}<span style="min-width:56px;text-align:center">${v}</span>${btn('More','more','',`data-v="${k}" aria-label="More"`)}`;
+const advice=n=>{const w=n.trim().toLowerCase(),syl=(w.match(/[aeiouy]+/g)||[]).length;if(!w)return'Empty means Deep Dive';if(/^(hey|hello|hi|yes|no|ok|okay|stop|open|music|play|computer|phone|mum|mom|dad|alexa|siri|google|hey google|jarvis|the|time|good|today|really|maybe|sorry|thank you)$/.test(w))return'People and other devices use this word often, so it would wake by mistake';if(w.replace(/\W/g,'').length<4||syl<2)return'This is too short. Other words sound like it. Two or three syllables work best';return''};
+let wt={n:0,on:false,text:''},mt=0,hearing=false,rec=false;
+const pages={
+Models(){if(sub)return sub.add?adding():modelPage();const job=(k,n,h,off)=>{const m=byId(C[k]);return row(n,h,val(k,m?name(m):'Off',n))+chs(k,(off?ch(k,'','Off','',!m):'')+C.models.filter(m=>k!=='spare'||m.here).map(m=>ch(k,m.id,name(m),where(m),C[k]===m.id)).join(''))};const net=[C.plan,C.choose].map(byId).filter(m=>m&&!m.here).map(m=>HOST[m.kind]);const who=net[0]||'the company you choose';
+return `<h3>Your models</h3><div class="grp">${C.models.map(m=>row(esc(name(m)),m.what||`${m.kind}, ${where(m)}`,btn('Change','edit','',`data-v="${m.id}" aria-label="Change ${esc(name(m))}"`))).join('')}${row('Add another','From a company on the internet, or a program on this computer',btn('Add a model','add'))}</div>
+<h3>What they are used for</h3><div class="grp">${job('plan','Planning and answering','Longer tasks and questions. Needs a larger model that writes',1)}${job('choose','Finding buttons and fields','Runs at every step, so small and quick is best')}${job('spare','When one of them fails','DeepDive says why and goes on with this one',1)}</div>
+<h3>Models on the internet</h3><div class="grp">${tog('cloud','Send what is on the screen to models on the internet',`Window titles, the names of buttons, fields, apps and files, and your request then go to ${who}. A plain question is sent either way`)}${net.length&&!C.cloud?nt(`${who} is chosen above but this is off, so it only answers plain questions`,1):''}</div>`},
+Voice(){const bad=advice(C.name);return `<h3>Listening</h3><div class="grp">${row('Language you speak','DeepDive understands what you say to it in this language',val('lang',C.lang,'Language you speak'))}${chs('lang',['English (United States)','English (India)','English (United Kingdom)'].map(l=>ch('lang',l,l,'',C.lang===l)).join(''))}
+${row('Speech model','Turns your voice into words. Your voice stays on this computer',val('stt',C.stt,'Speech model'))}${chs('stt',ch('stt','Small speech model','Small speech model','on this computer, English',C.stt==='Small speech model')+ch('stt','Windows\u2019 own recogniser','Windows\u2019 own recogniser','older, makes more mistakes',C.stt!=='Small speech model'))}
+${row('Microphone','',val('mic',C.mic,'Microphone'))}${chs('mic',['Default microphone','Laptop microphone','USB headset'].map(l=>ch('mic',l,l,l[0]==='D'?'the one chosen in Windows':'',C.mic===l)).join(''))}
+<div class="row noline"><div class="l"><p class="s" role="status">${mt===1?'Say something. The bar should move':mt===2?'It hears you well':'Check that it hears you'}</p></div><div class="r"><span class="lev" aria-hidden="true"><b data-own="1" id="lev"></b></span>${btn(mt===1?'Stop':'Test','mictest')}</div></div>
+${row('When I finish speaking',C.speak==='check'?'Shows the words first, so you can fix them':'Starts when it is sure of the words. Risky steps still ask',picker('after',['Check first','Start at once'],C.speak==='check'?'Check first':'Start at once','When I finish speaking'))}</div>
+<h3>Wake by name</h3><div class="grp">${tog('wake','Wake me by name','Say the name, then what you want. The microphone stays on all the time for this. Only this computer listens, and nothing is recorded or sent. Off until you switch it on')}
+${fld('name','Name','Any name you like. Two or three syllables work best','Deep Dive',C.name)}${bad?nt(bad,1):''}
+<div class="row"><div class="l"><p>Say it three times to test</p><p class="s" role="status">${wt.text||'The microphone is open only during the test'}</p></div><div class="r"><span class="trio" aria-hidden="true">${[0,1,2].map(i=>`<span class="mini" data-mini="${i<wt.n?1:.12}" data-warm="${wt.on&&i===wt.n?1:0}" data-busy="${wt.on&&i===wt.n?1:0}"></span>`).join('')}</span>${btn(wt.on?'Stop':wt.text?'Test again':'Start test','waketest')}</div></div>${C.wake?nt('While this is on, a small microphone shows beside the porthole. A yes to a question can never be given by voice'):''}</div>
+<h3>Speaking</h3><div class="grp">${tog('talk','Speak answers aloud')}${row('Voice','Made on this computer by KittenTTS, in English',val('speaker',C.speaker,'Voice'))}${chs('speaker',SPEAKERS.map(s=>ch('speaker',s[0],s[0],s[1],C.speaker===s[0])).join(''))}${row('Speed','',step('rate',C.rate>0?'+'+C.rate:C.rate))}${row('Try it','Says a sentence with this voice and speed',btn(hearing?'Speaking':'Hear it','hear','',hearing?'disabled':''))}</div>`},
+Apps:()=>`<p class="s" style="margin-top:4px">Write program names with commas between them, for example: notepad, outlook</p><div class="grp">${fld('never','Never touch these','','None',C.never)}${fld('ask','Always ask before doing anything in these','','None',C.ask)}${fld('only','Work only in these','Empty means all programs','All programs',C.only)}</div><p class="nt" style="padding-top:12px">Password fields and terminals are always refused</p>`,
+Look:()=>`<div class="grp">${row('Place on the top edge','',picker('place',['Left','Centre','Right'],C.place,'Place on the top edge'))}${tog('follow','Move to the screen I am working on')}${tog('companion','Show the pointer that points at things')}${tog('motion','Animate changes','Also off while Windows\u2019 own animations are off')}${row('Start in',MODES[C.start][1],picker('startin',Object.keys(MODES),C.start,'Start in'))}</div><p class="nt" style="padding-top:12px">Dark, light or high contrast follows Windows</p>`,
+Shortcut:()=>`<div class="grp">${row(`<kbd>${esc(C.keys)}</kbd>`,'Tap it to type a request. Hold it to talk and let go when you have finished',rec?'':btn('Change','record'))}${rec?nt('Press the new keys now. Esc keeps the old ones',1):''}</div>`,
+Connections:()=>`<h3>Scripts</h3><p class="s">Other programs on this computer can send requests. They need the token in your .deepdive folder, and only you can approve what they ask for</p><div class="grp">${tog('api','Allow scripts to connect')}${fld('port','Port','','9932',C.port)}</div><h3>OpenJarvis</h3><p class="s">Lets DeepDive use an OpenJarvis that you already run</p><div class="grp">${fld('jarvis','Address','','http://127.0.0.1:8000',C.jarvis)}</div>`,
+History:()=>`<div class="grp">${row('Undo','Takes back the last action, where that is possible',btn('Undo the last action','undolast'))}${row('Keep logs for','Logs never hold what you typed, window titles or keys',step('days',C.days===1?'1 day':C.days+' days'))}${row('Log files','',btn('Open the log folder','logs'))}</div><h3>Latest requests</h3><div class="grp">${S.past.map(p=>row(esc(p[0]),`${p[1]}. ${p[2]}`)).join('')}</div>`};
+function adding(){const go=(n,r)=>`<button class="ch go" data-act="pickkind" data-v="${n}"><span>${n}</span><span class="s">${r}</span></button>`;return `<h3>A company on the internet</h3><p class="s">Larger and better models. You need a key from the company</p><div class="grp"><div class="chs" style="padding:4px 0">${go('OpenRouter','one key for hundreds of models, some free')}${go('Anthropic','Claude')}${go('OpenAI or similar','GPT, or any service that works the same way')}${go('Hugging Face','open models')}</div></div><h3>A program on this computer</h3><p class="s">What you ask and what is on the screen stays here</p><div class="grp"><div class="chs" style="padding:4px 0">${go('Ollama','running, 2 models')}${go('LM Studio','not running')}${go('llama.cpp','not running')}${go('OpenJarvis','one that you already run')}</div></div>`}
+function modelPage(){const q=sub,off=OFFERS[q.kind]||[],typed=q.model.trim().toLowerCase(),exact=off.find(o=>o[0]===typed),fit=off.filter(o=>typed.split(/[ /]/).every(w=>o[0].includes(w))),t=trial;let o='';if(q.kind!=='Small model'&&!exact&&off.length)o=(fit.length?`<div class="chs">${fit.map(f=>`<button class="ch go" data-act="offer" data-v="${f[0]}"><span>${f[0]}</span><span class="s">${f[1]}</span></button>`).join('')}</div>`:nt(q.kind+' does not list this name',1));if(exact&&exact[1]==='cannot write')o=nt('This one picks from a list but cannot write, so it cannot plan or answer',1);
+return `<p class="s">${q.here?'Runs on this computer':`Runs at ${HOST[q.kind]}, not on this computer`}</p>${q.kind==='Small model'?'':`<div class="grp">${q.here?'':fld('key','Key','Kept encrypted on this computer, for your Windows account only',q.key?'A key is saved. Type to replace it':'Paste the key here','','password')}${fld('model','Model','Type to search, or write its exact name','The name of the model',q.model)}${o}</div>`}
+<h3>Test</h3><div class="grp">${t==='done'?row('Planning and answering','Works, took 1.4 seconds')+row('Finding buttons and fields','Works, took 0.6 seconds'):''}${row(t==='run'?'Testing':q.fresh?'Test and add':'Test this model',t==='run'?'This can take half a minute':q.fresh?'One short made-up request. It is added when it works':'One short made-up request. Changes are saved as you make them',(q.fresh||q.kind==='Small model'?'':btn('Remove','remove','quiet'))+(t==='run'?'':btn(q.fresh?'Test and add':t?'Test again':'Test','testmodel',q.fresh?'main':'')))}${msg?nt(msg,1):''}</div>`}
+const summary={Models:()=>`${name(byId(C.plan)||byId('small'))} plans and answers`,Voice:()=>`${C.lang}. ${C.wake?`Wakes when you say ${C.name}`:'Wake by name is off'}`,Apps:()=>C.never?`Never touches ${C.never}`:C.ask?`Always asks in ${C.ask}`:'All programs',Look:()=>`${C.place} of the top edge, starts in ${C.start}`,Shortcut:()=>C.keys,Connections:()=>C.api?'Scripts may connect':'Scripts are off',History:()=>`Logs kept for ${C.days} days`};
+function page(){const D=deep();if(!D&&pageAt==='Home')pageAt='Models';put($('#nav'),PAGES.map(([n,i])=>`<button data-act="page" data-v="${n}" ${n===pageAt?'aria-current="page"':''}>${icon(i)}<span>${n}</span></button>`).join(''));
+const home=pageAt==='Home',title=sub?sub.add?'Add a model':(sub.fresh?'Add '+sub.kind:sub.kind):pageAt,back=sub?tap('back','subback','Back to models'):D&&!home?tap('back','home','All settings'):'';
+const key=pageAt+(sub?sub.add?'add':sub.kind:'')+D,pg=$('#pg');if(pg.dataset.at!==key){pg.dataset.at=key;pg.textContent='';pg.scrollTop=0}
+put(pg,home?`<div class="hd"><h2>Settings</h2></div><div class="grp homes">${PAGES.map(([n,i])=>`<button class="home" data-act="page" data-v="${n}">${icon(i)}<span>${n}<span class="s">${esc(summary[n]())}</span></span>${icon('next')}</button>`).join('')}</div>`:`<div class="hd">${back}<h2>${title}</h2></div>${pages[pageAt]()}`);strip()}
+function settings(p){const was=setOpen;setOpen=true;if(p){pageAt=p;sub=null}else if(!was)pageAt=deep()?'Home':pageAt==='Home'?'Models':pageAt;open='';trial=null;msg='';$('#set').classList.add('on');page();if(S.focus!==0)$('#pg').focus({preventScroll:true})}
+const level={s:new Spring(),tick(dt){const e=$('#lev');this.s.to=mt===1?voice(now):0;this.s.step(dt,16);if(e)e.style.transform=`scaleX(${clamp(this.s.at,0,1)})`;return mt===1||!this.s.still},finish(){const e=$('#lev');this.s.jump(mt===1?.6:0);if(e)e.style.transform=`scaleX(${this.s.at})`}};all.add(level);
+let WT=[];const wl=(f,ms)=>WT.push(setTimeout(f,ms));function wakeTest(){WT.forEach(clearTimeout);WT=[];if(wt.on){wt={n:0,on:false,text:''};return page()}const bad=advice(C.name)&&C.name.trim(),n=C.name.trim()||'Deep Dive';wt={n:0,on:true,text:`Say ${n}`};page();[1,2,3].forEach(i=>wl(()=>{if(!bad||i===1)wt.n++;wt.text=i<3?(bad&&i===2?'Not heard that time. Say it again':`Heard it. Say it again, ${i} of 3`):'';if(i===3){wt.on=false;wt.text=bad?'Heard 1 of 3. Choose a longer name':'Heard 3 of 3. This name works'}page()},i*1500))}
+
+// ---- every button
+const A={open(){go('typing',{pick:0,near:false})},speak(){speak()},jobs(){go('jobs')},mode(v){S.mode=v;isl.aim();menu()},behind(){S.behind=!S.behind;isl.aim()},settings(){shut();settings()},row(v){const r=S.view==='typing'?suggest(S.typed)[v]:S.rows[v];if(r)run(r.run)},
+cancel:shut,said,start(){run($('#said').value)},stop(){clear();comp.leave();note('Stopped');go('done',{title:'Stopped',detail:cap(S.req),redo:false})},yes(){const t=S.asked.then;t()},no(){note('Not done');comp.leave();go('done',{title:'Left it alone',detail:'Nothing was sent or changed by this step',redo:false})},close:shut,undo:undoAll,doit(){S.redo=false;S.undo=[];S.step=0;run(S.req,'Live')},stopjob(v){S.jobs=S.jobs.filter(j=>j.id!=v);isl.aim()},
+closeset(){setOpen=false;$('#set').classList.remove('on');rec=false;mt=0;strip()},page(v){pageAt=v;sub=null;open='';trial=null;msg='';rec=false;page()},home(){A.page('Home')},subback(){sub=sub.fresh?{add:1}:null;trial=null;msg='';page()},
+tog(v){C[v]=!C[v];if(v==='motion')still();page();isl.aim()},expand(v){open=open===v?'':v;page()},choose(v){const[k,x]=v.split('|');C[k]=x;open='';page()},after(v){C.speak=v==='Check first'?'check':'run';page()},place(v){C.place=v;page();isl.aim();isl.finish()},startin(v){C.start=v;S.mode=v;page();isl.aim()},
+less(k){C[k]=k==='days'?Math.max(1,C.days-1):Math.max(-10,C.rate-1);page()},more(k){C[k]=k==='days'?Math.min(90,C.days+1):Math.min(10,C.rate+1);page()},hear(){hearing=true;page();setTimeout(()=>{hearing=false;page()},1800)},mictest(){mt=mt===1?0:1;page();kick();if(mt===1)setTimeout(()=>{if(mt===1){mt=2;page()}},5000)},waketest:wakeTest,record(){rec=true;page();$('#pg').focus()},undolast(){undoAll()},logs(){go('done',{title:'Opened the log folder',detail:'',redo:false})},
+add(){sub={add:1};page()},edit(v){sub=byId(v);trial=null;page()},pickkind(v){sub={fresh:1,kind:v,model:'',here:!HOST[v],id:'m'+Date.now()};trial=null;page()},offer(v){sub.model=v;const f=$('#f-model');f.value=v;page()},remove(){C.models=C.models.filter(m=>m!==sub);for(const k of['plan','choose','spare'])if(C[k]===sub.id)C[k]=k==='plan'?'':'small';sub=null;page()},
+testmodel(){if(!sub.model&&sub.kind!=='Small model'){msg='Choose a model first';return page()}if(sub.fresh&&!sub.here&&!sub.key){msg='Paste a key first. In this design any letters will do';return page()}msg='';trial='run';page();const q=sub;setTimeout(()=>{if(sub!==q)return;trial='done';if(q.fresh){q.fresh=0;C.models.push(q);sub=null}page()},1600)},
+m1(){A.open()},m5(){settings()},m6(){undoAll()},m7(){shut();$('#live').textContent='DeepDive would quit here'}};
+desk.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(e.target.closest('#menu')===null&&!e.target.closest('#tray'))menu(0);if(!b||b.disabled)return;S.focus=e.detail===0?1:null;A[b.dataset.act](b.dataset.v)});
+desk.addEventListener('input',e=>{const t=e.target,v=t.value;if(t.nodeName==='TEXTAREA'&&v.includes('\n')){t.value=v.replace(/\n+/g,' ')}if(t.id==='ask'){S.typed=t.value;S.pick=0;isl.aim()}else if(t.id==='said'){S.heard=t.value;isl.aim()}else if(t.id==='f-key'){sub.key=!!t.value}else if(t.id==='f-model'){sub.model=t.value;trial=null;page()}else if(t.id.startsWith('f-')){C[t.id.slice(2)]=t.value;if(t.id==='f-name')wt={n:0,on:false,text:''};page()}});
+desk.addEventListener('focusout',e=>{if(e.target.id==='f-name'&&!e.target.value.trim()){C.name=e.target.value='Deep Dive';page()}});
+let esc1=0,held=0,hold=0;
+document.addEventListener('keydown',e=>{if(rec){e.preventDefault();if(e.key==='Escape')rec=false;else if(!['Control','Shift','Alt','Meta'].includes(e.key)&&(e.ctrlKey||e.altKey)){C.keys=[e.ctrlKey&&'Ctrl',e.altKey&&'Alt',e.shiftKey&&'Shift',e.key===' '?'Space':cap(e.key)].filter(Boolean).join(' ');rec=false}page();return}
+if(e.ctrlKey&&e.shiftKey&&e.code==='Space'){e.preventDefault();if(!held){held=1;hold=setTimeout(()=>{held=2;speak()},300)}return}
+const m=e.target.closest?.('[role=radiogroup]'),d={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[e.key];if(m&&d){e.preventDefault();const b=$$('[role=radio]',m),i=(b.indexOf(e.target)+d+b.length)%b.length;if(m.classList.contains('modes')){b[i].click();b[i].focus()}else b[i].focus();return}
+if($('#menu').classList.contains('on')&&d){e.preventDefault();const b=$$('#menu button');b[(b.indexOf(document.activeElement)+d+b.length)%b.length].focus();return}
+if(e.target.id==='ask'){const n=suggest(S.typed).length;if(d&&(e.key==='ArrowDown'||e.key==='ArrowUp')){e.preventDefault();S.pick=(S.pick+d+n)%n;isl.aim();return}if(e.key==='Enter'){e.preventDefault();S.focus=1;A.row(S.pick);return}}
+if(e.target.id==='said'&&e.key==='Enter'){e.preventDefault();S.focus=1;A.start();return}if(e.key==='Enter'&&e.target.nodeName==='TEXTAREA'){e.preventDefault();return}
+if(S.view==='which'&&/^[1-9]$/.test(e.key)&&e.target.closest?.('#isl'))return A.row(e.key-1);
+if(e.key==='Escape'){if($('#menu').classList.contains('on')){menu(0);$('#tray').focus();return}const busy=['thinking','working'].includes(S.view);if(busy){if(performance.now()-esc1<700)A.stop();esc1=performance.now()}else if(S.view!=='rest'){if(S.view==='asking')A.no();else shut()}else if(setOpen)A.closeset()}});
+document.addEventListener('keyup',e=>{if(held&&(e.code==='Space'||e.key==='Control'||e.key==='Shift')){clearTimeout(hold);const h=held;held=0;if(h===2)said();else if(S.view==='asking'){S.focus=1;isl.lay.querySelector('[data-act=no]').focus()}else A.open()}});
+$('#clip').addEventListener('pointerenter',e=>{if(e.pointerType==='touch')return;S.near=true;isl.aim()});$('#clip').addEventListener('pointerleave',e=>{if(e.pointerType==='touch')return;S.near=false;isl.aim()});
+// ---- tray.rs
+function menu(at){const m=$('#menu');if(at===0){m.classList.remove('on');return}put(m,`<button role="menuitem" data-act="m1"><i></i>Type a request</button><hr>${[['Preview','changes nothing'],['Guide','points at things'],['Live','really does it']].map(x=>`<button role="menuitemradio" aria-checked="${S.mode===x[0]}" data-act="mode" data-v="${x[0]}"><i>${S.mode===x[0]?icon('tick'):''}</i>${x[0]}, ${x[1]}</button>`).join('')}<hr><button role="menuitem" data-act="m6"><i></i>Undo the last action</button><button role="menuitem" data-act="m5"><i></i>Settings</button><hr><button role="menuitem" data-act="m7"><i></i>Quit DeepDive</button>`);if(at){m.style.left=clamp(at[0],8,desk.clientWidth-260)+'px';m.style.top=clamp(at[1],8,desk.clientHeight-52-m.offsetHeight)+'px';m.classList.add('on')}}
+const trayMenu=()=>{const t=$('#tray');menu([t.offsetLeft-190,desk.clientHeight])};
+$('#tray').onclick=e=>{$('#menu').classList.contains('on')?menu(0):trayMenu();if(e.detail===0)$('#menu button').focus()};$('#menu').addEventListener('click',e=>{if(e.target.closest('button'))menu(0)});
+$('#isl').addEventListener('contextmenu',e=>{e.preventDefault();const d=desk.getBoundingClientRect();menu([e.clientX-d.left,e.clientY-d.top])});
+// ---- the strip outside the app
+const show=(v,o)=>()=>{clear();comp.leave();S.focus=0;S.redo=false;S.undo=[];S.near=false;S.armed=true;Object.assign(S,{req:'open notepad then type \'milk\' and press Send',hint:''},o);go(v)};
+const STEPS=[{t:'Open Notepad',app:'Notepad',el:'#note'},{t:'Type \u201cmilk\u201d',app:'Notepad',el:'#notet'},{t:'Press Send',app:'Mail',el:'#send'}];
+const STATES=[['Resting',show('rest')],['Pointer near',show('rest',{near:true})],['Typing',show('typing',{typed:'note',pick:0})],['Listening',()=>{S.focus=0;S.near=false;speak()}],['Called by name',()=>{S.focus=0;S.near=false;speak(true)}],['Words to check',show('heard',{heard:'Open Notepad then type red shoes'})],['Thinking',show('thinking')],['Working',()=>{show('working',{steps:STEPS,step:1})();comp.go($('#notet'),'Type \u201cmilk\u201d')}],['Needs you',show('asking',{asked:{q:'Press Send in Mail?',why:'Sending cannot be undone',then(){go('done',{title:'Pressed Send in Mail',detail:'This cannot be undone'})}}})],['Which one',show('which',{title:'Which one do you mean?',pick:-1,rows:[{i:'app',n:'Android Studio',run:'open Android Studio'},{i:'app',n:'Visual Studio',run:'open Visual Studio'}]})],['Answer',show('reply',{req:'what is fastmcp',reply:'FastMCP is a Python library for writing MCP servers, which give AI programs tools to use. A small model wrote this, so check it if it matters.'})],['Disk space',show('disks',{req:'How much disk space is left'})],['Preview done',show('done',{title:'Would press Save in Notepad',detail:'Preview only. Nothing was changed',redo:true,req:'press Attach'})],['Done',show('done',{title:'Typed \u201cmilk\u201d in Notepad',detail:'Type \u2018milk\u2019 in Notepad',undo:[()=>{}]})],['Problem',show('problem',{title:'Nothing on screen is called \u201cExport\u201d',req:'click Export'})],['Jobs',()=>{if(!S.jobs.length)jobsN(3);show('jobs')()}],['Pointer',()=>{show('rest')();comp.go($('#send'),'Send is here')}],['Tray menu',()=>{show('rest')();trayMenu()}]];
+let mark='Resting';
+function strip(){put($('#strip'),`<div><b>State</b>${STATES.map(([n])=>`<button data-s="${n}" aria-pressed="${mark===n}">${n}</button>`).join('')}</div><div><b>Settings</b>${[...(deep()?['Home']:[]),...PAGES.map(p=>p[0])].map(n=>`<button data-p="${n}" aria-pressed="${setOpen&&pageAt===n}">${n==='Home'?'Overview':n}</button>`).join('')}<button data-p="" ${setOpen?'':'hidden'}>Close</button></div><div><b>Background jobs</b>${[0,1,2,3,5].map(n=>`<button data-j="${n}" aria-pressed="${S.jobs.length===n}">${n}</button>`).join('')}</div>`)}
+$('#strip').onclick=e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;menu(0);if(d.s){mark=d.s;if(setOpen)A.closeset();STATES.find(x=>x[0]===d.s)[1]();strip()}else if(d.p!=null){if(!d.p)A.closeset();else{shut();S.focus=0;settings(d.p)}}else{jobsN(+d.j);isl.aim()}};
+desk.addEventListener('pointerdown',()=>{mark=''});
+setInterval(()=>{if(document.hidden||!S.jobs.length)return;S.jobs.forEach(j=>j.lv=j.lv>.93?.12:j.lv+.05);if(['rest','jobs'].includes(S.view))isl.aim()},4000);
+// ---- page switches
+let wanted=true;function still(){moving=wanted&&C.motion;root.classList.toggle('still',!moving);if(moving)kick();else for(const m of all)m.finish()}
+function group(id,f,v){const g=$(id),set=v=>{for(const b of g.children)b.setAttribute('aria-pressed',b.dataset.v===v);f(v)};g.onclick=e=>{const b=e.target.closest('button');if(b)set(b.dataset.v)};set(v)}
+$('.cap .tap').innerHTML=icon('close');const trayPort=new Port(20,$('#trayp'));
+const paint=()=>{colours();const w=P.water,b=P.back;if(!P.light)P.water=[228,231,234];trayPort.draw(20);P.water=w;P.back=b;for(const p of small.values())p.draw(p.box);isl.draw()};
+colours();
+group('#dir',v=>{root.dataset.dir=v;isl.lay?.remove();isl.lay=null;isl.key='';isl.first=true;S.focus=0;paint();if(setOpen){if(v==='deep'&&pageAt==='Models'&&!sub)pageAt='Models';page()}isl.aim()},'line');
+group('#theme',v=>{root.dataset.theme=v;paint()},matchMedia('(forced-colors: active)').matches?'hc':matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');
+group('#motion',v=>{wanted=v==='1';still()},matchMedia('(prefers-reduced-motion: reduce)').matches?'0':'1');
+const tick=()=>$('#clock').textContent=new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});tick();setInterval(tick,20000);
+let wide=0;const ro=new ResizeObserver(()=>{const w=desk.clientWidth;if(w===wide)return;wide=w;desk.classList.toggle('narrow',w<700);if(setOpen)page();isl.aim();isl.finish()});ro.observe(desk);
+window.__p={S,C,A,all,STATES,isl,small};
+}</script></body></html>

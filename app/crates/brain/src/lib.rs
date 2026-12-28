@@ -12,6 +12,7 @@ mod memory;
 mod plan;
 mod run;
 mod safety;
+mod sense;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -93,10 +94,19 @@ impl Handle {
             return;
         }
         match c {
-            Command::Run { request, mode, window, background, from, tag } => {
+            Command::Run { request, mode, window, mut background, from, tag } => {
                 if from == From::Person {
-                    if ["stop", "cancel", "stop it", "stop that", "never mind", "stop everything"].contains(&words::key(&request).as_str()) {
-                        return sh.stop(|_| true, "you said so");
+                    // "No, don't" answers an open question; without one it is a way of saying stop.
+                    let answers = hub::Shared::plain_answer(&request) && sh.asking();
+                    match sense::stops(&request).filter(|_| !answers) {
+                        Some(sense::Stop::All) => return sh.stop(|_| true, "you said so"),
+                        Some(sense::Stop::This) if sh.busy() => return sh.stop(|j| !j.background, "you said so"),
+                        _ => {}
+                    }
+                    // "Actually click Italic instead" takes the place of what is running.
+                    if sense::replaces(&request) && sh.busy() && !sh.asking() {
+                        sh.stop(|j| !j.background, "you wanted something else");
+                        background = false;
                     }
                     // While a question is open, saying anything else means no, and only the button means yes.
                     // Work that goes on beside it does not answer it, but "no" does, however it was sent.
@@ -144,7 +154,7 @@ impl Handle {
                     Err(e) => sh.emit(Event::Note { job: 0, text: format!("The settings file has a mistake, so the old settings stay in use: {e}"), problem: true }),
                 }
             }
-            Command::TryVoice => {} // the voice is not the brain's business
+            Command::TryVoice | Command::TryName { .. } => {} // the voice is not the brain's business
             Command::Quit => sh.quit(),
         }
     }
@@ -153,6 +163,12 @@ impl Handle {
     /// While `State::Asking` is shown, moving the mouse is how people answer, so do not call this for it then.
     pub fn takeover(&self, why: &str) {
         self.sh.stop(|j| !j.background, why);
+    }
+
+    /// The same for the mouse and ordinary keys. A job that only waits for what it has opened goes on: there is nothing left
+    /// for it to do that the person could disturb, and they have often just pressed "Do it" with that mouse.
+    pub fn hands(&self, why: &str) {
+        self.sh.stop(|j| !j.background && !j.waits.load(std::sync::atomic::Ordering::SeqCst), why);
     }
 
     /// Stops everything and waits for the workers to end, but not for ever.

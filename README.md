@@ -9,15 +9,23 @@ further down for comparison.
 
 ## Using it
 
-Open `bin\deepdive-app.exe`. A small pill with a round window, the porthole, appears at the top of the screen. What it is doing
-shows in the porthole.
+Open `bin\deepdive-app.exe`. A small square of dots appears at the top of the screen. The dots show what it is doing: a ring that
+spreads while it waits, a wave while it listens, a grid that fills while it works, a question mark when it needs your yes, a check mark
+when it is done, an exclamation mark when something went wrong. Brackets or a scope instead of dots, and **Hide when idle**, are under Settings, Look.
 
-- **Press the microphone** on the pill and speak. It stops when you pause. Or **hold Ctrl+Shift+Space** while you speak; a tap is for typing.
-  The microphone is open only while it says "Listening".
+- **Press the microphone** and speak. It stops when you pause. Or **hold Ctrl+Shift+Space** while you speak; a tap is for typing.
+  The microphone is open only while it says "Listening", unless you switch on the next one.
+- **Call it by name**, if you like: Settings, Voice, **Listen for its name**, and choose the name. Then say "Deep Dive", or the name
+  you gave it, and what you want. The microphone then stays on, but nothing leaves this computer and nothing is recorded.
+  **Try the name** shows what was heard each time you say it, and lets what was misheard count as the name too.
+- **Send by itself** (Settings, Voice, off at first) starts as soon as you stop talking. When it is off, words it is not sure of wait in
+  the box for you to check. Anything that deletes, sends or pays asks first either way.
 - **While you type**, apps and files that fit appear below. Choose with the arrow keys and Enter, or click. Enter alone does what the
   first line says.
-- **Preview** changes nothing, **Guide** points, **Live** really does it. It starts in Preview.
-- Esc twice always stops it. During a live run, so does moving the mouse or pressing a key.
+- **Preview** changes nothing, **Guide** points, **Live** really does it. It starts in Preview. The word at the end of the box shows
+  which one is on; press it to change it, to work in the background, to undo, or for the settings.
+- Esc twice always stops it. During a live run, so does moving the mouse or pressing a key, unless all that is left is to wait for
+  an app, file or website it has just opened.
 - After a preview, **Do it** carries out what was just shown, without changing the mode.
 - When nothing on screen fits, it says so and offers to look it up on Google. It asks first, because that sends your words there.
 - When it is not clear what you mean ("open studio" with two such apps), it asks back. Answer with **Speak** or **Type**.
@@ -40,6 +48,8 @@ Things to say or type:
 | `click Export then wait for Export finished` | waits for the app instead of guessing |
 | `tell me when Status says done` | watches in the background, without using the model |
 | `check that Name says Bob` | passes or fails, for testing your own apps |
+| `turn it off`, `do that again`, `the other one`, `no, I meant Italic` | goes on from what was just done, for two minutes |
+| `wait, stop`, `don't do that`, `actually click Italic instead` | stops what is running, or does the other thing instead |
 | `save that as morning setup`, later `morning setup` | a routine, stored as readable text |
 
 Whole tasks ("book me a flight") and questions about a window need a larger model, chosen under Settings, Models: Ollama,
@@ -76,6 +86,36 @@ internet. That small model has no switch for moods, so a mood is the woman whose
 model does have one, but needs 1.4 GB more to download. They speak English; other languages, and letters they cannot read, go to
 Windows' voice. Everything is in `voices`; without that folder DeepDive uses Windows' voice.
 
+### How it hears you
+
+English is understood by OpenAI's [Whisper](https://github.com/openai/whisper) "tiny.en", 42 MB, on this computer and without the
+internet. It gets the names on screen as spelling hints only, so it writes what you said and does not bend it towards a button.
+Your words appear while you speak, the first after about a second, and are looked at again every 1.1 to 1.4 seconds. They are only for
+you to see: what counts is made from the whole recording once you stop, which takes about 0.7 seconds for a short request. Other languages
+still use the recogniser that comes with Windows, which mishears much more and shows nothing while you speak.
+
+154 sentences spoken by seven computer voices, half of them made quiet and noisy, compared with Windows' recogniser:
+
+| | Wrong words | Whole sentences right |
+|---|---|---|
+| Whisper, as it is used here | 2.8% | 137 of 154 |
+| Windows' recogniser, all of them clean and loud | 40.0% | 57 of 154 |
+
+What it is not sure of goes into the box for you to check: that caught 15 of the 17 wrong ones, and 8 of the 137 right ones too.
+
+The files belong in `voices\whisper-tiny`: `encoder_model_int8.onnx`, `decoder_model_merged_int8.onnx` (both from the `onnx` folder) and
+`vocab.json` from [onnx-community/whisper-tiny.en](https://huggingface.co/onnx-community/whisper-tiny.en). Without them Windows' recogniser
+is used and calling it by name is not offered.
+
+### When something goes wrong
+
+`%USERPROFILE%\.deepdive\logs` holds one text file a day with what each part did: `heard` and `voice` (what was understood, how sure, how
+long it took), `wake` (each time something was compared with the name), `ask` and `job` (the request, its steps and what came of
+them), `look` (how many controls were seen), `files` (each search and its best finds), `model` (which one, how long, what it said),
+`problem` and `crash`. It stays on this computer. What you ask to type, passwords and keys are left out; your requests, the answers and names of
+files are in it, so read it before you send it to anyone. **Detailed logs** under Settings, History switches it off, and
+**Keep logs for** says when old days are deleted.
+
 From a terminal, `bin\deepdive.exe --help` lists everything, including `look --json`, `history`, `doctor` and `mcp` for other
 AI agents. [app/docs/openjarvis.md](app/docs/openjarvis.md) explains OpenJarvis, [app/DESIGN.md](app/DESIGN.md) how it is built.
 
@@ -84,17 +124,19 @@ AI agents. [app/docs/openjarvis.md](app/docs/openjarvis.md) explains OpenJarvis,
 | | |
 |---|---|
 | DeepDive itself, idle | 1.8 MB, 0 to 0.1% CPU; about 4 MB after work |
-| The pill, panel and pointer alone, moving | 1.4 to 2.8 MB, 0.5 to 1.9% CPU, 120 frames a second |
+| The island, panel and pointer alone, moving | 1.4 to 2.8 MB, 0.5 to 1.9% CPU, 120 frames a second |
 | DeepDive itself, working | 4 to 6 MB, 2.8% CPU |
 | While it looks for a file, a few seconds | 4.6 MB, about 13% CPU |
-| Speech helper, only while needed | 14 to 19 MB; 60 to 80 MB with a KittenTTS voice |
+| Speech helper, only while needed | about 120 MB with Whisper, the KittenTTS voice included; about 0.7 s from the end of a short request to its text |
+| Speech helper, writing your words while you speak | 114 to 118 MB, about 12% CPU |
+| Speech helper, waiting for its name in a quiet room | 116 MB, 0.0% CPU |
 | Bundled model, while loaded | about 1 GB of graphics memory |
 
 Memory is the private working set, the number Task Manager shows.
 
 ### Not tested yet
 
-A person's voice, the microphone and speakers; OpenRouter or any other cloud model with a real key, Ollama, LM Studio or OpenJarvis for real (only stand-ins);
+A person's voice (only computer voices so far, so accents are open), a real microphone and speakers; OpenRouter or any other cloud model with a real key, Ollama, LM Studio or OpenJarvis for real (only stand-ins);
 more than one monitor; screen readers. How the KittenTTS voices sound to a person: Windows' speech recogniser understood Grace, Iris and
 Martha word for word, or nearly, and Serena least.
 
@@ -203,7 +245,7 @@ Results on a GTX 1650:
 - It does not plan: "book me a flight" will not work, but naming each step will.
 - Risk words cover English and the common ones in seven other languages. Names in other scripts always ask.
 
-The voices are KittenTTS 2 Nano by KittenML (Apache-2.0), run by Microsoft's ONNX Runtime (MIT). The word list and the rules for
+Listening is Whisper tiny.en by OpenAI (Apache-2.0), converted by the ONNX Community. The voices are KittenTTS 2 Nano by KittenML (Apache-2.0), run by Microsoft's ONNX Runtime (MIT). The word list and the rules for
 pronouncing come from misaki by hexgrad (Apache-2.0), rewritten in Rust, with CMUdict and a small network by Peter Reid for other
 words. The licences are in `voices/licences`.
 

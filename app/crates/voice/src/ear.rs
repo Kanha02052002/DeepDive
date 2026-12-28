@@ -1,4 +1,5 @@
-//! Turns one held-down talk key into text with the offline recogniser that comes with Windows.
+//! Turns one held-down talk key into text with the old offline recogniser that comes with Windows. It mishears a lot, so it is
+//! only used for languages that `whisper` does not know, and when Whisper's files are not here.
 //!
 //! Only `SpInprocRecognizer` is used. The shared one would start Windows Speech Recognition and open the microphone.
 
@@ -13,7 +14,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE},
-    Globalization::{LCIDToLocaleName, LocaleNameToLCID},
+    Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LocaleNameToLCID, LOCALE_SENGLISHDISPLAYNAME},
     Media::Speech::*,
     System::{
         Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL},
@@ -62,8 +63,15 @@ pub fn engines(category: PCWSTR, language: Option<u32>) -> Win<Vec<ISpObjectToke
     }
 }
 
+/// What people call a language, such as "English (United States)".
+pub fn called(code: &str) -> String {
+    let mut name = [0u16; 128];
+    let n = unsafe { GetLocaleInfoEx(&HSTRING::from(code), LOCALE_SENGLISHDISPLAYNAME, Some(&mut name)) };
+    if n > 1 { String::from_utf16_lossy(&name[..n as usize - 1]) } else { code.into() }
+}
+
 /// Language names of the installed engines, for messages.
-fn installed(category: PCWSTR) -> Vec<String> {
+pub fn installed(category: PCWSTR) -> Vec<String> {
     let mut out: Vec<String> = engines(category, None)
         .unwrap_or_default()
         .iter()
@@ -123,6 +131,9 @@ impl Board {
             *held = (held.0 + 1, names);
             unsafe { drop(SetEvent(self.changed)) };
         }
+    }
+    pub fn latest(&self) -> Names {
+        self.names.lock().unwrap().1.clone()
     }
     fn newer(&self, than: u64) -> Option<(u64, Names)> {
         let held = self.names.lock().unwrap();

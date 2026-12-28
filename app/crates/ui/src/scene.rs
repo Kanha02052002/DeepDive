@@ -1,14 +1,15 @@
 //! Where everything goes. Turns the model into a list of things to draw, with positions in screen pixels measured from
-//! the point on the screen's top edge that the island hangs from. Nothing here draws or calls Windows except to measure text.
+//! the point near the screen's top edge that everything hangs from. A small island says what is going on; a panel or a few
+//! chips float below it. Nothing here draws or calls Windows except to measure text.
 
 use crate::icons::Icon;
+use crate::mark::{Says, LONG, SIZE};
 use crate::paint::R;
 use crate::stage::icon_size;
-use crate::story::{Act, Ear, Row, Story, View};
+use crate::story::{Act, Ear, Job, Row, Story, View};
 use crate::text::{Font, Text};
 use crate::theme::Role;
-use crate::water::Water;
-use deepdive_types::Mode;
+use deepdive_types::{Mode, State};
 
 /// Names one thing on screen, so it can move instead of being replaced when the island changes shape.
 pub type Key = (&'static str, u32);
@@ -20,8 +21,10 @@ pub enum Look {
     Plain,
     /// Text only.
     Quiet,
-    /// One of the three modes; true when it is the one in use.
-    Mode(Mode, bool),
+    /// The mode in use. Opens the list with the others; true while that is open.
+    Mode(bool),
+    /// Quiet, with all letters equally wide.
+    Count,
     /// One of several choices; true when chosen.
     Pick(bool),
     Switch(bool),
@@ -37,10 +40,11 @@ pub enum Look {
 pub enum What {
     Text { lines: Vec<String>, font: Font, role: Role, lead: f32 },
     Button { label: String, font: Font, look: Look },
-    /// The round window with water in it.
-    Port,
-    /// Loudness.
-    Bars,
+    /// The words as they are understood while someone speaks: every line of them, how wide all lines up to each one are
+    /// together, and how much of each has settled, in bytes. The last lines that fit are on show.
+    Words { lines: Vec<String>, ends: Vec<f32>, sure: Vec<usize>, font: Font, lead: f32 },
+    /// The sign that shows what is going on.
+    Mark,
     /// Where the text box goes. The hint shows until the real box covers it. `boxed` gives it a surface of its own.
     Field { hint: String, font: Font, boxed: bool },
     Surface(Role),
@@ -51,11 +55,18 @@ pub enum What {
     Icon(Icon, Role),
     /// A step that is under way, or one still to come.
     Dot(Role),
-    /// Something to choose with the arrow keys, a number or a click.
-    Row { icon: Icon, name: String, place: String, end: String, on: bool, font: Font, small: Font },
+    /// A small thing on its own, to choose with the arrow keys, a number or a click, or only to read. `place` and `end` are
+    /// for screen readers; `tail` is what shows of them.
+    Chip { number: String, name: String, tail: String, place: String, end: String, on: bool, font: Font, small: Font },
+    /// Counts what runs in the background and shows how far it is.
+    Bubble { share: f32, count: String, font: Font },
+    /// A line of the menu, with what it does under its name. The mode in use has a mark.
+    Entry { name: String, help: String, on: Option<bool>, font: Font, small: Font },
     Rule,
     /// How much of something is used, from 0 to 1.
     Gauge(f32),
+    /// How far a job is, as a small field of dots.
+    Progress(f32),
     /// Shows how far something has been scrolled.
     Thumb,
 }
@@ -76,25 +87,35 @@ pub struct Item {
     pub say: String,
 }
 
+/// A box that things lie in. The island itself is the first one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Card {
+    pub key: Key,
+    pub at: R,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
-    pub w: f32,
-    pub h: f32,
-    /// Of the bottom corners.
-    pub radius: f32,
-    /// How far it flares out where it meets the edge of the screen.
-    pub shoulder: f32,
-    pub water: Water,
+    pub cards: Vec<Card>,
     pub items: Vec<Item>,
+    pub says: Says,
     /// How far the text can be scrolled.
     pub scroll_max: f32,
     /// What the keyboard starts on.
     pub first: Option<Key>,
 }
 
+impl Scene {
+    /// Everything in it.
+    pub fn bounds(&self) -> R {
+        let all = self.cards.iter().map(|c| c.at).chain(self.items.iter().map(|i| i.clip.unwrap_or(i.at)));
+        all.reduce(|a, b| a.union(&b)).unwrap_or(R::new(0.0, 0.0, 0.0, 0.0))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
-    /// Free part of the screen, without the taskbar.
+    /// Free part of the screen, without the taskbar and the space kept above the island.
     pub room: (f32, f32),
     /// Pixels per unit: 1.0 at 100%.
     pub scale: f32,
@@ -106,6 +127,8 @@ pub struct Env {
     pub now: u64,
     /// The pointer or the keyboard is on the island, so it shows more than it does at rest.
     pub near: bool,
+    /// Nothing at all shows at rest.
+    pub hide: bool,
 }
 
 /// Lays things out from the top, with a few shared measurements.
@@ -123,11 +146,19 @@ pub struct Para {
     pub role: Role,
     pub key: Key,
     pub at_once: bool,
+    /// How far apart its lines are, as a share of their height, and how much room is left above it.
+    pub lead: f32,
+    pub above: f32,
 }
 
 impl Para {
     pub fn new(key: Key, s: impl Into<String>, size: f32, role: Role) -> Self {
-        Self { s: s.into(), size, bold: false, role, key, at_once: false }
+        Self { s: s.into(), size, bold: false, role, key, at_once: false, lead: 1.06, above: 3.0 }
+    }
+    /// Closer together, as on the island.
+    fn close(mut self) -> Self {
+        (self.lead, self.above) = (if self.size < 14.0 { 1.04 } else { 1.0 }, 1.0);
+        self
     }
     pub fn bold(mut self) -> Self {
         self.bold = true;
@@ -157,7 +188,10 @@ impl<'a> Build<'a> {
         (n * self.scale).round()
     }
     pub fn font(&self, size: f32, bold: bool) -> Font {
-        Font { px: (size * self.scale * self.zoom).round() as i32, bold }
+        Font { px: (size * self.scale * self.zoom).round() as i32, bold, mono: false }
+    }
+    fn mono(&self, size: f32) -> Font {
+        Font { mono: true, ..self.font(size, false) }
     }
     pub fn put(&mut self, key: Key, at: R, what: What, act: Option<Act>) {
         self.items.push(Item { key, at, what, act, clip: None, at_once: false, off: false, say: String::new() });
@@ -166,11 +200,11 @@ impl<'a> Build<'a> {
     pub fn button_size(&self, label: &str, look: Look) -> (f32, f32) {
         let f = self.button_font(look);
         let (side, up) = match look {
-            Look::Mode(..) => (10.0, 12.0),
+            Look::Mode(_) | Look::Count => (9.0, 15.0),
             Look::Quiet => (8.0, 8.0),
             Look::Switch(_) => (0.0, 8.0),
             Look::Nav(..) => (10.0, 14.0),
-            _ => (14.0, 13.0),
+            _ => (13.0, 12.0),
         };
         let extra = match look {
             Look::Switch(_) => self.px(46.0),
@@ -183,10 +217,9 @@ impl<'a> Build<'a> {
 
     fn button_font(&self, look: Look) -> Font {
         match look {
-            Look::Mode(m, on) => self.font(12.0, on && m == Mode::Live),
+            Look::Mode(_) | Look::Count => self.mono(13.0),
             Look::Quiet | Look::Switch(_) => self.font(12.0, false),
-            Look::Main => self.font(14.0, true),
-            Look::Plain => self.font(14.0, false),
+            Look::Main | Look::Plain => self.font(15.0, false),
             _ => self.font(13.0, false),
         }
     }
@@ -203,7 +236,6 @@ impl<'a> Build<'a> {
     /// Paragraphs under each other in a column of width `w`. Taller than `most`, they scroll. Returns the height used and
     /// how far they can scroll.
     pub fn paragraphs(&mut self, paras: Vec<Para>, x: f32, y: f32, w: f32, most: f32, scroll: f32) -> (f32, f32) {
-        let gap = self.px(3.0);
         let most = most.max(self.text.line(self.font(14.0, false)) * 2.2);
         let measure = |b: &Self, wide: f32| {
             let mut all = Vec::new();
@@ -213,13 +245,16 @@ impl<'a> Build<'a> {
                     continue;
                 }
                 let f = b.font(p.size, p.bold);
-                let lead = (b.text.line(f) * 1.06).round();
+                let lead = (b.text.line(f) * p.lead).round();
                 let lines = b.text.wrap(&p.s, f, wide);
                 let tall = lead * lines.len() as f32;
+                if h > 0.0 {
+                    h += b.px(p.above);
+                }
                 all.push((p, lines, f, lead, h, tall));
-                h += tall + gap;
+                h += tall;
             }
-            (all, (h - gap).max(0.0))
+            (all, h)
         };
         let (mut all, mut full) = measure(self, w);
         let long = full > most;
@@ -252,14 +287,15 @@ impl<'a> Build<'a> {
     }
 }
 
-const PAD: f32 = 20.0;
-/// The porthole in an open island, and at rest.
-const PORT: f32 = 48.0;
-const PORT_REST: f32 = 30.0;
-/// The flare at the screen's edge: wider for the pill, which is otherwise so small that it would look cut off.
-const SHOULDER: f32 = 12.0;
-const SHOULDER_PILL: f32 = 18.0;
-const SHOULDER_BUBBLE: f32 = 8.0;
+/// Kept free between the island and the edges of the screen.
+pub const TOP: f32 = 12.0;
+pub const SIDE: f32 = 14.0;
+/// Where the words begin: after the mark, or after the wide display of the voice.
+const COL: f32 = 48.0;
+const COL_WIDE: f32 = 148.0;
+/// Lines of what is being said that show at once.
+const HEARD_LINES: usize = 3;
+const ASK: &str = "Ask, or say what to do";
 
 /// What the chosen mode does, in a sentence.
 pub fn mode_words(m: Mode) -> &'static str {
@@ -267,14 +303,6 @@ pub fn mode_words(m: Mode) -> &'static str {
         Mode::Preview => "Shows what it would do and changes nothing",
         Mode::Guide => "Points at the control and leaves it to you",
         Mode::Live => "Really does it. Press Esc twice to stop",
-    }
-}
-
-fn mode_short(m: Mode) -> &'static str {
-    match m {
-        Mode::Preview => "shows it, changes nothing",
-        Mode::Guide => "points, you press",
-        Mode::Live => "really does it",
     }
 }
 
@@ -286,76 +314,96 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
-/// How far a job is, as the height of the water.
-fn progress(number: u32, of: u32) -> f32 {
-    if of > 1 { (number.max(1) as f32 - 0.5) / of as f32 } else { 0.55 }
+/// How far a job is, from 0 to 1.
+fn share(j: &Job) -> f32 {
+    if j.of > 1 { (j.number.max(1) as f32 - 0.5) / j.of as f32 } else { 0.0 }
 }
 
-fn water(m: &Story, view: View) -> Water {
-    let calm = |level| Water { level, warm: false, live: m.mode == Mode::Live, busy: false, voice: false };
+/// What the mark shows.
+fn says(m: &Story, view: View) -> Says {
+    let behind = m.behind_count() as u32;
+    let job = |id| m.job(id);
     match view {
-        View::Rest | View::Typing | View::Jobs => calm(0.5),
-        View::Listening if m.ear == Ear::On => Water { warm: true, voice: true, ..calm(0.3) },
-        View::Listening | View::Thinking => Water { busy: true, ..calm(0.5) },
-        View::Working(id) => Water { busy: true, ..calm(m.job(id).map_or(0.5, |j| progress(j.number, j.of))) },
-        View::Asking(_) => Water { warm: true, ..calm(0.8) },
-        View::Reply(id) if m.choices(id).is_some() => Water { warm: true, ..calm(0.6) },
-        View::Reply(id) if m.job(id).is_some_and(|j| j.active()) => Water { busy: true, ..calm(0.8) },
-        View::Reply(_) | View::Done(_) => calm(1.0),
-        View::Problem(_) => calm(0.12),
+        View::Rest | View::Jobs if behind > 0 => Says::Count(behind),
+        View::Rest | View::Jobs | View::Typing => Says::Rest,
+        View::Listening if m.ear == Ear::On => Says::Listen,
+        View::Listening => Says::Think(!m.hearing.is_empty()),
+        View::Thinking => Says::Think(false),
+        View::Working(id) => match job(id) {
+            Some(j) if !j.step.is_empty() => Says::Work(j.number.max(1), j.of.max(1)),
+            _ => Says::Think(false),
+        },
+        View::Asking(_) => Says::Ask,
+        View::Reply(id) if m.choices(id).is_some() => Says::Ask,
+        View::Reply(_) | View::Done(_) | View::Problem(_) if m.state == State::Speaking => Says::Talk,
+        View::Reply(id) if job(id).is_some_and(Job::active) => Says::Think(false),
+        View::Reply(_) => Says::Rest,
+        View::Done(id) => match job(id).and_then(|j| j.mode.map(|m| (m, j.of))) {
+            Some((Mode::Preview, of)) if of > 0 => Says::Count(of),
+            Some((Mode::Guide, _)) => Says::Yours,
+            _ => Says::Done,
+        },
+        View::Problem(_) => Says::Bad,
     }
 }
 
-/// A list under the header: things to pick, steps, or disks.
-#[derive(Default)]
-struct Panel {
-    paras: Vec<Para>,
-    buttons: Vec<Btn>,
-    /// The buttons get a line of their own even when they would fit beside the words.
-    below: bool,
-    width: f32,
-    field: bool,
-    bars: bool,
-    rows: Vec<Row>,
-    /// Counts the rows, so that they can be picked by number.
-    numbered: bool,
-    steps: Vec<(Mark, String)>,
-    gauges: Vec<(String, f32, String)>,
-    first: Option<Key>,
+/// What stands at the right end of the island.
+enum End {
+    Words(Btn),
+    Icon(Key, Icon, &'static str, Act),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mark {
-    Done,
-    Now,
-    Next,
+/// The island: words beside the mark, and what can be done about them.
+#[derive(Default)]
+struct Pill {
+    /// How wide it is at least and at most.
+    wide: (f32, f32),
+    paras: Vec<Para>,
+    /// Follows the first words, for example "2/3".
+    count: String,
+    /// Pressing the words opens the text box; this is what a screen reader calls it.
+    opens: String,
+    field: bool,
+    ends: Vec<End>,
+    /// The buttons are larger and always stand under the words, because a decision needs to be read first.
+    decide: bool,
+    help: String,
+    first: Option<Key>,
 }
 
 pub fn layout(m: &Story, env: &Env, text: &Text) -> Scene {
     let mut b = Build::new(text, env.scale, env.text);
     let view = m.view();
-    let mut scene = match view {
-        View::Rest => rest(m, env, &mut b),
-        View::Jobs => jobs(m, env, &mut b),
-        _ => match compact(m, view, env, &b) {
-            Some(p) => small(p, env, &mut b),
-            None => open(m, view, env, &mut b),
-        },
+    let mut s = Scene { says: says(m, view), ..Default::default() };
+    if env.hide && view == View::Rest {
+        return s;
+    }
+    let most = (env.room.1 * 0.86).floor();
+    let left = |w: f32| -(w * env.place).round();
+    let (w, h) = if view == View::Rest && !env.near { rest(m, &mut b, &mut s) } else { pill(island(m, view, env), m, env, most, &mut b, &mut s) };
+    b.shift(0, left(w), 0.0);
+    s.cards.push(Card { key: ("pill", 0), at: R::new(left(w), 0.0, w, h) });
+    if m.behind_count() > 0 && !matches!(view, View::Rest | View::Jobs) {
+        bubble(m, s.cards[0].at, env, &mut b);
+    }
+    let (from, y) = (b.items.len(), h + b.px(8.0));
+    let room = most - y;
+    let panel = match view {
+        View::Typing if m.menu => Some(menu(m, env, room, &mut b)),
+        View::Working(id) if env.near => steps(m.job(id).unwrap(), m, env, room, &mut b),
+        View::Reply(id) if m.choices(id).is_none() => Some(reply(m.job(id).unwrap(), env, room, &mut b, &mut s)),
+        View::Jobs => Some(jobs(m, env, room, &mut b)),
+        _ => None,
     };
-    scene.water = water(m, view);
-    if m.behind_count() > 0 && view != View::Jobs {
-        bubble(m, &scene, env, &mut b);
-    }
-    scene.items = b.items;
-    // From here on, positions count from the point the island hangs from.
-    let left = -(scene.w * env.place).round();
-    for i in &mut scene.items {
-        i.at.x += left;
-        if let Some(c) = &mut i.clip {
-            c.x += left;
+    match panel {
+        Some((w, h)) => {
+            b.shift(from, left(w), y);
+            s.cards.push(Card { key: ("panel", 0), at: R::new(left(w), y, w, h) });
         }
+        None => chips(m, view, env, y, most, &mut b),
     }
-    scene
+    s.items = b.items;
+    s
 }
 
 impl Build<'_> {
@@ -369,261 +417,166 @@ impl Build<'_> {
         }
         w
     }
-    fn tap(&mut self, key: Key, at: R, icon: Icon, name: &'static str, act: Act) {
-        self.put(key, at, What::Tap { icon, name }, Some(act));
-    }
     /// A small button that is only an icon, bigger for someone who has asked for bigger words.
     fn tap_size(&self, n: f32) -> f32 {
         (self.px(n) * self.zoom.min(1.5)).round()
     }
-    fn port(&mut self, x: f32, y: f32, size: f32) {
-        self.put(("port", 0), R::new(x, y, size, size), What::Port, None);
+    /// Gives a screen reader other words for the last item.
+    fn say(&mut self, words: String) {
+        self.items.last_mut().unwrap().say = words;
+    }
+    /// Moves everything from number `from` on.
+    fn shift(&mut self, from: usize, x: f32, y: f32) {
+        for i in &mut self.items[from..] {
+            for r in std::iter::once(&mut i.at).chain(&mut i.clip) {
+                (r.x, r.y) = (r.x + x, r.y + y);
+            }
+        }
+    }
+    fn end_size(&self, e: &End, big: bool) -> (f32, f32) {
+        match e {
+            End::Words(q) => {
+                let (w, h) = self.button_size(&q.label, q.look);
+                if big { (w + self.px(14.0), h + self.px(6.0)) } else { (w, h) }
+            }
+            End::Icon(..) => (self.tap_size(32.0), self.tap_size(32.0)),
+        }
+    }
+    fn end(&mut self, e: End, x: f32, y: f32, (w, h): (f32, f32)) {
+        match e {
+            End::Words(q) => {
+                self.button(q, x, y);
+                self.items.last_mut().unwrap().at = R::new(x, y, w, h);
+            }
+            End::Icon(key, icon, name, act) => self.put(key, R::new(x, y, w, h), What::Tap { icon, name }, Some(act)),
+        }
     }
 }
 
 fn wide_for(want: f32, env: &Env, b: &Build) -> f32 {
-    b.px(want * env.text.min(1.6)).min((env.room.0 - 2.0 * b.px(24.0)).floor())
+    b.px(want * env.text.min(1.6)).min((env.room.0 - 2.0 * b.px(SIDE)).floor())
 }
 
-// ---- small shapes
+// ---- the island
 
-fn rest(m: &Story, env: &Env, b: &mut Build) -> Scene {
-    let name = format!("DeepDive, {} mode. Open to type a request", mode_name(m.mode));
-    let mut s = Scene { shoulder: b.px(SHOULDER_PILL), radius: b.px(18.0), first: Some(("open", 0)), ..Default::default() };
-    if !env.near {
-        let d = b.px(PORT_REST);
-        (s.w, s.h) = (d + 2.0 * b.px(20.0), b.px(42.0));
-        b.put(("open", 0), R::new(0.0, 0.0, s.w, s.h), What::Hit(name), Some(Act::Open));
-        b.port(b.px(20.0), b.px(5.0), d);
-        return s;
-    }
-    let (f, small, strong) = (b.font(13.0, false), b.font(12.0, false), b.font(12.0, true));
-    let (d, h) = (b.px(32.0), b.px(46.0).max(b.text.line(f) + b.px(14.0)).max(b.tap_size(32.0) + b.px(10.0)));
-    let w = wide_for(400.0, env, b);
-    let mic = b.tap_size(32.0);
-    let end = w - b.px(8.0) - mic;
-    b.put(("open", 0), R::new(0.0, 0.0, end - b.px(4.0), h), What::Hit(name), Some(Act::Open));
-    b.tap(("mic", 0), R::new(end, ((h - mic) / 2.0).round() - b.px(1.0), mic, mic), Icon::Mic, "Speak a request", Act::Speak);
-    b.port(b.px(12.0), ((h - d) / 2.0).round() - b.px(1.0), d);
-    let (x, up) = (b.px(54.0), h - b.px(3.0));
-    let live = m.mode == Mode::Live;
-    let mode_w = b.text.width(mode_name(m.mode), strong);
-    let mut right = end - b.px(10.0) - mode_w;
-    b.line(("mode name", 0), mode_name(m.mode), if live { strong } else { small }, if live { Role::AccentText } else { Role::Soft }, right, 0.0, up, mode_w + 1.0);
-    let ask = "Ask, or say what to do";
-    let keys = m.shortcut.replace('+', " ");
-    let keys_w = b.text.width(&keys, small);
-    if !m.shortcut_taken && x + b.text.width(ask, f) + b.px(24.0) + keys_w < right {
-        right -= b.px(12.0) + keys_w;
-        b.line(("keys", 0), &keys, small, Role::Soft, right, 0.0, up, keys_w + 1.0);
-    }
-    b.line(("title", 0), ask, f, Role::Text, x, 0.0, up, right - x - b.px(10.0));
-    (s.w, s.h) = (w, h);
-    s
+/// Only the mark.
+fn rest(m: &Story, b: &mut Build, s: &mut Scene) -> (f32, f32) {
+    let (d, z) = (b.px(36.0), b.px(SIZE));
+    let behind = if m.behind_count() > 0 { format!(", {} in the background", m.behind_count()) } else { String::new() };
+    let name = format!("DeepDive, {} mode{behind}. Open to type a request", mode_name(m.mode));
+    b.put(("open", 0), R::new(0.0, 0.0, d, d), What::Hit(name), Some(Act::Open));
+    b.put(("logo", 0), R::new(((d - z) / 2.0).round(), ((d - z) / 2.0).round(), z, z), What::Mark, None);
+    s.first = Some(("open", 0));
+    (d, d)
 }
 
-/// One line that says enough for now. The rest shows when the pointer comes near.
-struct Small {
-    words: String,
-    count: String,
-    icon: Option<Icon>,
-    stop: Option<Act>,
-    close: bool,
-    width: f32,
-}
-
-fn compact(m: &Story, view: View, env: &Env, b: &Build) -> Option<Small> {
-    if env.near {
-        return None;
-    }
-    let small = |words: String| Small { words, count: String::new(), icon: None, stop: None, close: false, width: 300.0 };
+fn island(m: &Story, view: View, env: &Env) -> Pill {
+    let title = |s: String| Para::new(("title", 0), s, 15.0, Role::Text).bold().close();
+    let soft = |s: String| Para::new(("detail", 0), s, 13.0, Role::Soft).close();
+    let warn = |key, s: String| Para::new((key, 0), s, 13.0, Role::AccentText).close();
+    let stop = |job| End::Words(Btn::new(("stop", 0), "Stop", Look::Main, Act::Stop(job)));
+    let close = || End::Icon(("close", 0), Icon::Close, "Close", Act::Close);
+    let mic = || End::Icon(("mic", 0), Icon::Mic, "Speak a request", Act::Speak);
+    let undo = |id| {
+        let n = m.can_undo(id);
+        let label = if n == 1 { "Undo".to_string() } else { format!("Undo {n} steps") };
+        (n > 0).then(|| End::Words(Btn::new(("undo", 0), label, Look::Plain, Act::Undo(n))))
+    };
+    let mut p = Pill::default();
     match view {
-        View::Thinking => Some(Small { stop: Some(Act::Stop(None)), ..small("Working out what to do".into()) }),
-        View::Working(id) => {
-            let j = m.job(id)?;
-            let words = if j.step.is_empty() { "Working out what to do".to_string() } else { j.step.clone() };
-            // Another program's work, and work in many steps, is always shown in full.
-            (j.of <= 1 && !j.other && j.problem.is_empty()).then(|| Small { stop: Some(Act::Stop(Some(id))), ..small(words) })
-        }
-        View::Done(id) => {
-            let j = m.job(id)?;
-            let nothing = m.can_undo(id) == 0 && m.previewed(id).is_none() && j.mode != Some(Mode::Guide);
-            let words = if j.note.is_empty() { "Done".to_string() } else { j.note.clone() };
-            let fits = b.text.width(&words, b.font(13.0, false)) < wide_for(400.0, env, b) - b.px(110.0) && !words.contains('\n');
-            (nothing && fits).then(|| {
-                let width = (b.text.width(&words, b.font(13.0, false)) / b.scale / b.zoom.min(1.6) + 130.0).clamp(200.0, 400.0);
-                Small { icon: Some(Icon::Tick), close: true, width, ..small(words) }
-            })
-        }
-        _ => None,
-    }
-}
-
-fn small(p: Small, env: &Env, b: &mut Build) -> Scene {
-    let f = b.font(13.0, false);
-    let (d, h) = (b.px(32.0), b.px(46.0).max(b.text.line(f) + b.px(14.0)).max(b.tap_size(32.0) + b.px(10.0)));
-    let w = wide_for(p.width, env, b);
-    let (up, tap) = (h - b.px(3.0), b.tap_size(32.0));
-    b.port(b.px(12.0), ((h - d) / 2.0).round() - b.px(1.0), d);
-    let mut x = b.px(54.0);
-    let mut right = w - b.px(14.0);
-    let mut first = None;
-    if let Some(act) = p.stop.or(p.close.then_some(Act::Close)) {
-        right = w - b.px(8.0) - tap;
-        let (key, icon, name) = if p.close { (("close", 0), Icon::Close, "Close") } else { (("stop", 0), Icon::Stop, "Stop") };
-        first = Some(key);
-        b.tap(key, R::new(right, ((h - tap) / 2.0).round() - b.px(1.0), tap, tap), icon, name, act);
-        right -= b.px(6.0);
-    }
-    if !p.count.is_empty() {
-        let s = b.font(12.0, false);
-        let cw = b.text.width(&p.count, s);
-        right -= cw;
-        b.line(("count", 0), &p.count, s, Role::Soft, right, 0.0, up, cw + 1.0);
-        right -= b.px(10.0);
-    }
-    if let Some(i) = p.icon {
-        let z = icon_size(b.text.line(f));
-        b.put(("icon", 0), R::new(x, ((up - z) / 2.0).round(), z, z), What::Icon(i, Role::Text), None);
-        x += z + b.px(8.0);
-    }
-    b.line(("title", 0), &p.words, f, Role::Text, x, 0.0, up, right - x);
-    Scene { w, h, radius: b.px(18.0), shoulder: b.px(SHOULDER_PILL), first, ..Default::default() }
-}
-
-/// Counts what runs in the background, beside the island on whichever side has room.
-fn bubble(m: &Story, s: &Scene, env: &Env, b: &mut Build) {
-    let f = b.font(12.0, true);
-    let n = m.behind_count().to_string();
-    let (tw, dot) = (b.text.width(&n, f), b.px(6.0));
-    let (h, side) = ((b.text.line(f) + b.px(12.0)).max(b.px(28.0)), b.px(12.0));
-    let w = side + dot + b.px(7.0) + tw + side;
-    let gap = s.shoulder + b.px(SHOULDER_BUBBLE) + b.px(4.0);
-    let x = if env.place > 0.9 { -gap - w } else { s.w + gap };
-    b.put(("bubble", 0), R::new(x, 0.0, w, h), What::Hit(format!("{n} in the background")), Some(Act::Jobs));
-    b.put(("bubble dot", 0), R::new(x + side, ((h - dot) / 2.0).round() - b.px(1.0), dot, dot), What::Dot(Role::Text), None);
-    b.line(("bubble count", 0), &n, f, Role::Text, x + side + dot + b.px(7.0), 0.0, h - b.px(2.0), tw + 1.0);
-}
-
-// ---- the open island
-
-fn panel(m: &Story, view: View, env: &Env, b: &Build) -> Panel {
-    let title = |s: String| Para::new(("title", 0), s, 16.0, Role::Text).bold();
-    let soft = |s: String| Para::new(("detail", 0), s, 13.0, Role::Soft);
-    let stop = |job| Btn::new(("stop", 0), "Stop", Look::Plain, Act::Stop(job));
-    let close = || Btn::new(("close", 0), "Close", Look::Plain, Act::Close);
-    let mut out = Panel { width: 480.0, ..Default::default() };
-    match view {
-        View::Listening => {
-            let (t, d) = match m.ear {
-                Ear::On if m.free => ("Listening", "Say what you want, then pause"),
-                Ear::On => ("Listening", "Let go when you have finished"),
-                _ => ("Working out what you said", ""),
-            };
-            out.paras = vec![title(t.into()), soft(d.into())];
-            out.bars = m.ear == Ear::On;
-            out.width = 560.0;
-            out.buttons = vec![Btn::new(("stop", 0), "Cancel", Look::Plain, Act::Stop(None))];
-            if m.free && m.ear == Ear::On {
-                out.buttons.push(Btn::new(("said", 0), "Done", Look::Plain, Act::Talk(false)));
+        View::Rest => {
+            p.wide = (326.0, 326.0);
+            p.paras = vec![Para::new(("title", 0), ASK, 15.0, Role::Text).close()];
+            p.opens = format!("DeepDive, {} mode. Open to type a request", mode_name(m.mode));
+            if m.behind_count() > 0 {
+                p.wide = (410.0, 410.0);
+                p.ends.push(End::Words(Btn::new(("jobs", 0), format!("{} running", m.behind_count()), Look::Count, Act::Jobs)));
             }
+            p.ends.push(mic());
+            p.first = Some(("open", 0));
+        }
+        View::Listening => {
+            let (on, words) = (m.ear == Ear::On, !m.hearing.is_empty());
+            let wide = if words { 520.0 } else if on { 400.0 } else { 340.0 };
+            p.wide = (wide, wide);
+            if !words {
+                p.paras = vec![title(if on { "Listening" } else { "Working out what you said" }.into())];
+            }
+            p.first = Some(("stop", 0));
+            if m.free && on {
+                p.ends.push(End::Words(Btn::new(("said", 0), "Done", Look::Plain, Act::Talk(false))));
+                p.first = Some(("said", 0));
+            }
+            p.ends.push(End::Icon(("stop", 0), Icon::Close, "Cancel", Act::Stop(None)));
         }
         View::Typing => {
-            if !m.hint.is_empty() {
-                out.paras = vec![Para::new(("detail", 0), m.hint.clone(), 12.0, Role::Soft)];
-            }
-            (out.width, out.field, out.rows) = (600.0, true, m.rows());
+            (p.wide, p.field) = ((480.0, 480.0), true);
+            p.ends = vec![End::Words(Btn::new(("menu", 0), mode_name(m.mode), Look::Mode(m.menu), Act::Menu)), mic()];
         }
         View::Thinking => {
-            let app = if m.app.is_empty() { String::new() } else { format!("In {}", m.app) };
-            out.paras = vec![title("Working out what to do".into()), soft(app)];
-            out.buttons = vec![stop(None)];
+            (p.wide, p.paras) = ((300.0, 460.0), vec![title("Working out what to do".into())]);
+            (p.ends, p.first) = (vec![stop(None)], Some(("stop", 0)));
         }
         View::Working(id) => {
             let j = m.job(id).unwrap();
             let mut d = Vec::new();
-            if j.of > 1 {
-                d.push(format!("Step {} of {}", j.number, j.of));
-            }
-            if m.state == deepdive_types::State::Waiting {
-                d.push(if m.app.is_empty() { "waiting until it is ready".into() } else { format!("waiting for {} to be ready", m.app) });
-            } else if !j.chose.is_empty() {
-                d.push(format!("chose {}", j.chose));
-            } else if !m.app.is_empty() {
-                d.push(format!("in {}", m.app));
-            }
             if j.other {
-                d.push("for another app".into());
+                d.push("For another app".to_string());
+            }
+            if m.state == State::Waiting {
+                d.push(if m.app.is_empty() { "Waiting until it is ready".into() } else { format!("Waiting for {} to be ready", m.app) });
             }
             if j.mode == Some(Mode::Live) && m.mode != Mode::Live {
-                d.push("still live".into()); // the switch only counts for the next request
+                d.push("Still live".into()); // the switch only counts for the next request
             }
-            let d = d.join(", ");
-            let d = d[..1.min(d.len())].to_uppercase() + d.get(1..).unwrap_or("");
-            let many = j.of > 1;
-            let step = if j.step.is_empty() { "Working out what to do".to_string() } else { j.step.clone() };
-            let head = if many && !j.request.is_empty() { b.text.cut(&j.request, b.font(16.0, true), b.px(560.0 - 200.0) * env.text.min(1.6)) } else { step };
-            out.paras = vec![title(head), soft(d)];
+            p.wide = (360.0, 520.0);
+            p.paras = vec![title(if j.step.is_empty() { "Working out what to do".into() } else { j.step.clone() }), soft(d.join(". "))];
             if !j.problem.is_empty() {
-                out.paras.push(Para::new(("problem", 0), j.problem.clone(), 13.0, Role::AccentText));
+                p.paras.push(warn("problem", j.problem.clone()));
             } else if !j.note.is_empty() {
-                out.paras.push(Para::new(("note", 0), j.note.clone(), 13.0, Role::Soft));
+                p.paras.push(Para::new(("note", 0), j.note.clone(), 13.0, Role::Soft).close());
             }
-            if many {
-                out.steps = steps(j);
-                out.width = 560.0;
+            if j.of > 1 {
+                p.count = format!("{}/{}", j.number.min(j.of), j.of);
             }
-            out.buttons = vec![stop(Some(id))];
+            (p.ends, p.first) = (vec![stop(Some(id))], Some(("stop", 0)));
         }
         View::Asking(id) => {
             let j = m.job(id).unwrap();
             let q = j.ask.as_ref().unwrap();
-            out.paras = vec![title(q.question.clone())];
+            p.wide = (430.0, 430.0);
+            p.paras = vec![Para::new(("title", 0), q.question.clone(), 18.0, Role::Text).bold().close()];
             if j.other {
                 // Said by DeepDive itself, above anything that comes from elsewhere.
-                out.paras.push(Para::new(("other", 0), "Another app asked for this, not you", 13.0, Role::AccentText));
+                p.paras.push(warn("other", "Another app asked for this, not you".into()));
             }
-            out.paras.push(soft(q.reason.clone()));
-            if !m.shortcut.is_empty() && !m.shortcut_taken {
-                out.paras.push(Para::new(("help", 0), format!("{} lets you answer with the keyboard", m.shortcut), 12.0, Role::Soft));
+            p.paras.push(soft(q.reason.clone()));
+            p.help = "Your voice cannot answer this".into();
+            if env.near && !m.shortcut.is_empty() && !m.shortcut_taken {
+                p.help = format!("{}. {} lets you use the keyboard", p.help, m.shortcut);
             }
             let off = !m.armed(env.now);
             let mut yes = Btn::new(("yes", q.ask as u32), "Go ahead", Look::Main, Act::Answer { ask: q.ask, yes: true });
             let mut no = Btn::new(("no", q.ask as u32), "Don't", Look::Plain, Act::Answer { ask: q.ask, yes: false });
             (yes.off, no.off) = (off, off);
-            out.first = Some(no.key); // Enter pressed in haste must never approve
-            out.buttons = vec![no, yes];
-            out.below = true;
+            p.first = Some(no.key); // Enter pressed in haste must never approve
+            p.ends = vec![End::Words(no), End::Words(yes)];
+            p.decide = true;
         }
         View::Reply(id) => {
             let j = m.job(id).unwrap();
-            let done = !(j.active() || j.replying);
-            out.width = 560.0;
-            // An answer often asks something back, or invites the next question.
-            out.buttons = if done {
-                vec![Btn::new(("speak", 0), "Speak", Look::Plain, Act::Speak), Btn::new(("write", 0), "Type", Look::Plain, Act::Open), close()]
-            } else {
-                vec![stop(Some(id))]
-            };
             if m.choices(id).is_some() {
-                let how = if m.shortcut.is_empty() || m.shortcut_taken { "Click it, or say “the second one”".to_string() } else { format!("Click it, say “the second one”, or press {} and its number", m.shortcut) };
-                out.paras = vec![title("Which one do you mean?".into()), soft(how)];
-                (out.rows, out.numbered) = (m.rows(), true);
-                out.first = Some(("row", 0));
-                return out;
+                (p.wide, p.paras) = ((320.0, 460.0), vec![title("Which one do you mean?".into())]);
+                (p.ends, p.first) = (vec![close()], Some(("row", 0)));
+            } else if j.active() || j.replying {
+                (p.wide, p.paras) = ((480.0, 480.0), vec![title("Answering".into())]);
+                (p.ends, p.first) = (vec![stop(Some(id))], Some(("stop", 0)));
+            } else {
+                // An answer often asks something back, or invites the next question.
+                (p.wide, p.paras) = ((480.0, 480.0), vec![Para::new(("title", 0), ASK, 15.0, Role::Soft).close()]);
+                p.opens = "Type".into();
+                (p.ends, p.first) = (vec![mic(), close()], Some(("close", 0)));
             }
-            let asked = Para::new(("detail", 0), b.text.cut(&j.request, b.font(13.0, false), b.px(260.0) * env.text.min(1.6)), 13.0, Role::Soft);
-            if let Some(g) = gauges(&j.reply).filter(|_| done) {
-                let t = if g.len() == 1 { "Space on your disk" } else { "Space on your disks" };
-                (out.paras, out.gauges) = (vec![asked, title(t.into())], g);
-                return out;
-            }
-            // A short answer is read at a glance; a long one like a page.
-            let short = j.reply.chars().count() < 90 && !j.reply.contains('\n') && done;
-            let mut p = Para::new(("reply", id), j.reply.clone(), if short { 16.0 } else { 14.0 }, Role::Text);
-            (p.at_once, p.bold) = (true, short);
-            out.paras = vec![asked, p];
-            out.below = !short;
         }
         View::Done(id) => {
             let j = m.job(id).unwrap();
@@ -632,48 +585,289 @@ fn panel(m: &Story, view: View, env: &Env, b: &Build) -> Panel {
                 Some(Mode::Guide) => "The last step is yours".into(),
                 _ => j.request.clone(),
             };
-            let t = if j.note.is_empty() { "Done".to_string() } else { j.note.clone() };
-            out.paras = vec![title(t), soft(words)];
-            let n = m.can_undo(id);
-            if n > 0 {
-                let label = if n == 1 { "Undo".to_string() } else { format!("Undo {n} steps") };
-                out.buttons.push(Btn::new(("undo", 0), label, Look::Plain, Act::Undo(n)));
-            }
-            out.buttons.push(close());
+            p.wide = (0.0, 460.0);
+            p.paras = vec![title(if j.note.is_empty() { "Done".into() } else { j.note.clone() }), soft(words)];
+            p.ends.extend(undo(id));
             if m.previewed(id).is_some() {
-                out.buttons.push(Btn::new(("do", 0), "Do it", Look::Main, Act::DoIt(id)));
-                out.first = Some(("close", 0));
+                p.ends.push(End::Words(Btn::new(("do", 0), "Do it", Look::Main, Act::DoIt(id))));
             }
+            p.ends.push(close());
+            p.first = Some(("close", 0));
         }
         View::Problem(id) => {
             let j = m.job(id).unwrap();
-            let t = if j.problem.is_empty() { "It stopped before the end".to_string() } else { j.problem.clone() };
-            out.paras = vec![title(t), soft(j.request.clone())];
-            let n = m.can_undo(id);
-            if n > 0 {
-                let label = if n == 1 { "Undo what was done".to_string() } else { format!("Undo {n} steps") };
-                out.buttons.push(Btn::new(("undo", 0), label, Look::Plain, Act::Undo(n)));
-            }
-            out.buttons.push(close());
+            p.wide = (0.0, 460.0);
+            let why = [&j.problem, &j.note].into_iter().find(|s| *s == &j.problem && !s.is_empty() || s.starts_with("Stopped"));
+            p.paras = vec![title(why.map_or("It stopped before the end".into(), |s| s.clone())), soft(j.request.clone())];
+            p.ends.extend(undo(id));
             if m.previewed(id).is_some() {
-                out.buttons.push(Btn::new(("do", 0), "Try in Live", Look::Main, Act::DoIt(id)));
-                out.first = Some(("close", 0));
+                p.ends.push(End::Words(Btn::new(("do", 0), "Try in Live", Look::Main, Act::DoIt(id))));
+            } else if !j.other {
+                p.ends.push(End::Words(Btn::new(("again", 0), "Type", Look::Main, Act::Again(id))));
             }
+            p.ends.push(close());
+            p.first = Some(("close", 0));
         }
-        View::Rest | View::Jobs => unreachable!(),
+        View::Jobs => {
+            (p.wide, p.paras) = ((400.0, 400.0), vec![title("In the background".into())]);
+            (p.ends, p.first) = (vec![close()], Some(("close", 0)));
+        }
     }
-    if out.first.is_none() {
-        out.first = out.buttons.last().map(|b| b.key);
-    }
-    out
+    p
 }
 
-/// What was done, what is being done and, as far as it is known, what comes next.
-fn steps(j: &crate::story::Job) -> Vec<(Mark, String)> {
-    let mut all: Vec<_> = j.past.iter().map(|s| (Mark::Done, s.clone())).collect();
-    all.push((Mark::Now, j.step.clone()));
-    all.extend(j.ahead.iter().map(|s| (Mark::Next, s.clone())));
-    all
+fn pill(p: Pill, m: &Story, env: &Env, most: f32, b: &mut Build, s: &mut Scene) -> (f32, f32) {
+    let f = b.font(15.0, false);
+    let line = b.text.line(f);
+    let sizes: Vec<_> = p.ends.iter().map(|e| b.end_size(e, p.decide)).collect();
+    let tall = sizes.iter().map(|z| z.1).fold(0.0, f32::max);
+    let row = b.px(44.0).max(line + b.px(24.0)).max(if p.decide { 0.0 } else { tall + b.px(12.0) });
+    let heard = matches!(s.says, Says::Listen | Says::Think(true));
+    let (col, edge, gap) = (b.px(if heard { COL_WIDE } else { COL }), b.px(6.0), b.px(if p.decide { 8.0 } else { 4.0 }));
+    let total = sizes.iter().map(|z| z.0 + gap).sum::<f32>() - gap;
+    let mono = b.mono(13.0);
+    let count_w = if p.count.is_empty() { 0.0 } else { b.text.width(&p.count, mono).ceil() + b.px(10.0) };
+    let widths: Vec<f32> = p.paras.iter().map(|q| b.text.width(&q.s, b.font(q.size, q.bold)).ceil()).collect();
+    let want = widths.iter().copied().fold(0.0, f32::max) + count_w;
+    let beside = edge + b.px(2.0) + total + edge;
+    let w = (col + want + beside).max(wide_for(p.wide.0, env, b)).min(wide_for(p.wide.1, env, b)).ceil();
+    // Beside the words if that leaves them enough room, otherwise under them.
+    let under = p.decide || !p.field && w - col - beside < want.min(b.px(150.0) * env.text.min(1.6));
+    let words = w - col - count_w - if under { b.px(12.0) } else { beside };
+    let top = ((row - line) / 2.0).round();
+
+    let mut h = row;
+    if p.field {
+        b.put(("field", 0), R::new(col, top - b.px(2.0), words, line + 2.0 * b.px(2.0)), What::Field { hint: ASK.into(), font: f, boxed: false }, None);
+    } else if p.paras.is_empty() {
+        h = h.max(top + hearing(m, R::new(col, top, words, line), f, b) + top);
+    } else {
+        // What stands under the words keeps its room.
+        let mut below = 0.0;
+        if under {
+            let (mut x, mut rows) = (col, 1.0);
+            for size in &sizes {
+                if x + size.0 > w - b.px(12.0) && x > col {
+                    (x, rows) = (col, rows + 1.0);
+                }
+                x += size.0 + gap;
+            }
+            let f = b.font(13.0, false);
+            let help = b.text.wrap(&p.help, f, w - col - b.px(12.0)).len() as f32 * b.text.line(f) * 1.1;
+            below = rows * (tall + gap) + help + b.px(24.0);
+        }
+        let room = most - 2.0 * top - below;
+        let (high, max) = b.paragraphs(p.paras, col, top, words, room, env.scroll);
+        (s.scroll_max, h) = (max, h.max(top + high + b.px(12.0)));
+        if !p.count.is_empty() {
+            b.line(("count", 0), &p.count, mono, Role::Soft, col + widths[0].min(words) + b.px(10.0), top, line, count_w);
+        }
+    }
+    let right = w - edge - total;
+    if !p.opens.is_empty() {
+        b.put(("open", 0), R::new(0.0, 0.0, right - b.px(2.0), h), What::Hit(p.opens), Some(Act::Open));
+        b.items.rotate_right(1); // under the words, and the first stop for the keyboard
+    }
+    // What stands side by side shares one middle line, however many lines the words take.
+    let side = if under { row } else { h };
+    b.put(("logo", 0), R::new(b.px(9.0), ((side - b.px(SIZE)) / 2.0).round(), b.px(if heard { LONG } else { SIZE }), b.px(SIZE)), What::Mark, None);
+    let (mut x, mut y) = if under { (col, h - b.px(1.0)) } else { (right, 0.0) };
+    for (e, size) in p.ends.into_iter().zip(sizes) {
+        if under && x + size.0 > w - b.px(12.0) && x > col {
+            (x, y) = (col, y + tall + gap);
+        }
+        let menu = matches!(&e, End::Words(q) if q.key.0 == "menu");
+        b.end(e, x, if under { y } else { ((side - size.1) / 2.0).round() }, size);
+        if menu {
+            b.say(format!("{} mode. {}. Change it", mode_name(m.mode), mode_words(m.mode)));
+        }
+        x += size.0 + gap;
+    }
+    if under {
+        h = y + tall + b.px(if p.decide { 14.0 } else { 12.0 });
+    }
+    if !p.help.is_empty() {
+        let help = vec![Para::new(("help", 0), p.help, 13.0, Role::Soft).close()];
+        h += b.paragraphs(help, col, y + tall + b.px(8.0), w - col - b.px(12.0), 1e6, 0.0).0 + b.px(8.0);
+    }
+    s.first = p.first;
+    (w, h)
+}
+
+/// What is being said, as far as it is understood. Returns how much height it takes.
+fn hearing(m: &Story, at: R, font: Font, b: &mut Build) -> f32 {
+    let lines = b.text.wrap(&m.hearing, font, at.w);
+    let shown = lines.len().max(b.text.wrap(&m.longest, font, at.w).len()).min(HEARD_LINES);
+    // Settled words are counted in letters, because line ends take the place of spaces.
+    let mut left = if m.ear == Ear::On { m.sure } else { usize::MAX };
+    let (mut ends, mut sure, mut all) = (Vec::new(), Vec::new(), 0.0);
+    for l in &lines {
+        let mut upto = l.len();
+        for (i, _) in l.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            if left == 0 {
+                upto = i;
+                break;
+            }
+            left -= 1;
+        }
+        sure.push(upto);
+        all += b.text.width(l, font);
+        ends.push(all);
+    }
+    let h = at.h * shown as f32;
+    b.put(("heard", 0), R::new(at.x, at.y, at.w, h), What::Words { lines, ends, sure, font, lead: at.h }, None);
+    h
+}
+
+/// Counts what runs in the background, beside the island on whichever side has room.
+fn bubble(m: &Story, pill: R, env: &Env, b: &mut Build) {
+    let font = b.mono(13.0);
+    let n = m.behind_count();
+    let all: f32 = m.jobs.iter().filter(|j| j.active() && j.behind).map(share).sum();
+    let h = b.px(36.0).max(b.text.line(font) + b.px(16.0));
+    let w = b.px(12.0 + 43.0 + 9.0 + 12.0) + b.text.width(&n.to_string(), font).ceil();
+    let (gap, edge) = (b.px(8.0), b.px(SIDE));
+    let x = if env.place > 0.9 { pill.x - gap - w } else { pill.right() + gap };
+    // On a narrow screen the island comes first; the list is still in the menu.
+    let from = -(edge + (env.room.0 - 2.0 * edge) * env.place);
+    if x >= from && x + w <= from + env.room.0 {
+        b.put(("bubble", 0), R::new(x, 0.0, w, h), What::Bubble { share: all / n as f32, count: n.to_string(), font }, Some(Act::Jobs));
+        b.say(format!("{n} in the background"));
+    }
+}
+
+// ---- what hangs below it
+
+/// Lines to pick from, or a word of advice, from `y` down to `bottom`.
+fn chips(m: &Story, view: View, env: &Env, y: f32, bottom: f32, b: &mut Build) {
+    let listen = |s: &str| vec![s.to_string()];
+    let (mut advice, mut rows) = (Vec::new(), Vec::new());
+    match view {
+        View::Listening if m.ear == Ear::Working && !m.hearing.is_empty() => advice = listen("Working out what you said"),
+        View::Listening if m.ear == Ear::On && m.hearing.is_empty() => advice = listen(if m.free { "Say what you want, then pause" } else { "Let go when you have finished" }),
+        View::Typing => {
+            advice.extend((m.questions() > 0).then(|| "A question is waiting, Esc shows it".to_string()));
+            advice.extend(Some(m.hint.clone()).filter(|h| !h.is_empty()));
+            rows = m.rows();
+        }
+        View::Reply(_) => rows = m.rows(),
+        _ => {}
+    }
+    let (font, small) = (b.font(15.0, false), b.mono(12.5));
+    let (h, side, most) = (b.px(36.0).max(b.text.line(font) + b.px(16.0)), b.px(14.0), wide_for(480.0, env, b));
+    let mut y = y;
+    let mut chip = |key: Key, number: String, name: &str, r: Option<Row>| {
+        let (place, end, act) = r.map_or((String::new(), "", None), |r| (r.place, r.end, Some(r.act)));
+        // The search says what it does by itself, and where a file is tells more than that it opens.
+        let tail = if !number.is_empty() || name.starts_with(end) { "" } else if end == "Open" { &place } else { end };
+        let more = |s: &str| if s.is_empty() { 0.0 } else { b.text.width(s, small).ceil() + b.px(12.0) };
+        let extra = more(&number) + more(tail) + 2.0 * side;
+        let name = b.text.cut(name, font, most - extra);
+        let w = b.text.width(&name, font).ceil() + extra;
+        let on = key.0 == "row" && m.pick == Some(key.1 as usize);
+        // A screen reader says the number to press, as the picture shows it.
+        let end = if number.is_empty() { end.to_string() } else { number.clone() };
+        let what = What::Chip { number, name, tail: tail.into(), place: place.clone(), end, on, font, small };
+        b.put(key, R::new(-(w * env.place).round(), y, w, h), what, act);
+        y += h + b.px(5.0);
+        y + h <= bottom
+    };
+    let mut fits = true;
+    for (i, a) in advice.into_iter().enumerate() {
+        fits = chip(("advice", i as u32), String::new(), &a, None);
+    }
+    // While typing, the box comes first; Enter works without any lines too.
+    let numbered = view != View::Typing;
+    for (i, r) in rows.into_iter().enumerate() {
+        if !fits {
+            break;
+        }
+        let name = r.name.clone();
+        fits = chip(("row", i as u32), if numbered { (i + 1).to_string() } else { String::new() }, &name, Some(r));
+    }
+}
+
+/// The modes and everything else, under the text box.
+fn menu(m: &Story, env: &Env, room: f32, b: &mut Build) -> (f32, f32) {
+    let (w, pad) = (wide_for(360.0, env, b), b.px(7.0));
+    let (mut font, small, side, inner) = (b.font(15.0, false), b.font(13.0, false), pad + b.px(11.0), w - 2.0 * pad);
+    let low = (b.text.line(small) * 1.04).round();
+    let count = 6.0 + (m.behind_count() > 0) as u8 as f32;
+    let tall = |row: f32| count * row + 2.0 * pad + b.px(13.0);
+    let row = b.text.line(font) + b.px(18.0);
+    // Very large words on a small screen leave no room for what each mode does; a screen reader still says it.
+    let (row, high) = if tall(row) + 3.0 * low <= room { (row, row + low) } else { (row.min(((room - tall(0.0)) / count).floor()), 0.0) };
+    let line = b.text.line(font) + b.px(4.0);
+    if line > row {
+        font.px = (font.px as f32 * row / line) as i32;
+    }
+    let mut y = pad;
+    let mut entry = |b: &mut Build, key: Key, name: String, help: &str, on: Option<bool>, act: Act| {
+        let brief = help.is_empty() || high == 0.0;
+        let h = if brief { row } else { high };
+        if key.0 == "behind" {
+            // A thin line, and room round it.
+            y += b.px(6.0);
+            b.put(("rule", 0), R::new(side, y, w - 2.0 * side, b.px(1.0).max(1.0)), What::Rule, None);
+            y += b.px(7.0);
+            b.put(key, R::new(pad, y, inner, h), What::Button { label: name.clone(), font, look: Look::Toggle(m.behind || m.busy()) }, Some(act));
+            b.line(("label", 0), &name, font, Role::Text, side + b.px(28.0), y, h, inner - b.px(39.0 + 52.0));
+        } else {
+            b.put(key, R::new(pad, y, inner, h), What::Entry { name: name.clone(), help: if brief { String::new() } else { help.into() }, on, font, small }, Some(act));
+            if !help.is_empty() {
+                b.say(format!("{name}, {help}"));
+            }
+        }
+        y += h;
+    };
+    for k in [Mode::Preview, Mode::Guide, Mode::Live] {
+        entry(b, ("mode", k as u32), mode_name(k).into(), mode_words(k), Some(k == m.mode), Act::Mode(k));
+    }
+    entry(b, ("behind", 0), "Do it in the background".into(), "", None, Act::Behind);
+    if m.behind_count() > 0 {
+        entry(b, ("jobs", 0), format!("In the background, {}", m.behind_count()), "", None, Act::Jobs);
+    }
+    entry(b, ("undo", 0), "Undo the last action".into(), "", None, Act::Undo(1));
+    entry(b, ("settings", 0), "Settings".into(), "", None, Act::Settings);
+    (w, y + pad)
+}
+
+/// What was done, what is being done and, as far as it is known, what comes next. Nothing when there is nothing to add.
+fn steps(j: &Job, m: &Story, env: &Env, room: f32, b: &mut Build) -> Option<(f32, f32)> {
+    let mut all: Vec<_> = j.past.iter().map(|s| (Role::Soft, s.as_str())).collect();
+    let now = all.len();
+    all.push((Role::Accent, if j.step.is_empty() { "Working out what to do" } else { &j.step }));
+    all.extend(j.ahead.iter().map(|s| (Role::Line, s.as_str())));
+    let about = if !j.chose.is_empty() { format!("Chose {}", j.chose) } else if !m.app.is_empty() { format!("In {}", m.app) } else { String::new() };
+    if j.of <= 1 && about.is_empty() {
+        return None;
+    }
+    let (w, pad, f, s) = (wide_for(400.0, env, b), b.px(18.0), b.font(15.0, false), b.font(13.0, false));
+    let row = b.text.line(f) + b.px(10.0);
+    let mut y = b.px(12.0);
+    if room < y + b.text.line(s) + row + b.px(14.0) {
+        return None;
+    }
+    if !about.is_empty() {
+        let l = b.text.line(s);
+        b.line(("about", 0), &about, s, Role::Soft, pad, y, l, w - 2.0 * pad);
+        y += l + b.px(4.0);
+    }
+    if j.of > 1 {
+        // A long task shows the steps around the current one.
+        let n = all.len();
+        let shown = n.min(7).min((((room - y - b.px(10.0)) / row).floor() as usize).max(1));
+        let from = now.saturating_sub(shown / 2).min(n - shown);
+        let z = icon_size(b.text.line(f));
+        for (i, (role, words)) in all.into_iter().enumerate().skip(from).take(shown) {
+            let k = i as u32;
+            let (d, what) = if role == Role::Soft { (z, What::Icon(Icon::Tick, Role::Soft)) } else { (b.px(9.0), What::Dot(role)) };
+            b.put(("done", k), R::new(pad + ((z - d) / 2.0).round(), y + ((row - d) / 2.0).round(), d, d), what, None);
+            b.line(("step", k), words, f, if role == Role::Line { Role::Soft } else { Role::Text }, pad + z + b.px(10.0), y, row, w - 2.0 * pad - z - b.px(10.0));
+            y += row;
+        }
+    }
+    Some((w, y + b.px(10.0)))
 }
 
 /// "Disk C: has 27 GB free of 237 GB. Disk D: ..." as label, share used and words. Nothing if it says anything else.
@@ -692,229 +886,73 @@ fn gauges(s: &str) -> Option<Vec<(String, f32, String)>> {
     Some(out)
 }
 
-fn open(m: &Story, view: View, env: &Env, b: &mut Build) -> Scene {
-    let p = panel(m, view, env, b);
-    let w = wide_for(p.width, env, b);
-    let (pad, top, port, gap) = (b.px(PAD), b.px(14.0), b.px(PORT), b.px(8.0));
-    let col = pad + port + b.px(16.0);
-    let most = (env.room.1 * 0.80).floor();
-    let mut scene = Scene { w, radius: b.px(20.0), shoulder: b.px(SHOULDER), first: p.first, ..Default::default() };
-
-    // Beside the words if that leaves them enough room, otherwise under them.
-    let sizes: Vec<(f32, f32)> = p.buttons.iter().map(|q| b.button_size(&q.label, q.look)).collect();
-    let (total, tall) = (sizes.iter().map(|s| s.0 + gap).sum::<f32>() - gap, sizes.iter().map(|s| s.1).fold(0.0, f32::max));
-    let bars = if p.bars { b.px(78.0) + b.px(16.0) } else { 0.0 };
-    let right = w - pad;
-    let beside = !p.buttons.is_empty() && !p.below && right - total - b.px(16.0) - bars - col >= b.px(150.0) * env.text.min(1.6);
-    let words_w = right - col - bars - if beside { total + b.px(16.0) } else { 0.0 };
-    // How much of the height everything but the words takes.
-    let mut under = Build::new(b.text, b.scale, b.zoom);
-    if !beside && !p.buttons.is_empty() {
-        let (mut x, mut y) = ((w - pad - total).max(pad), 0.0);
-        for (q, (bw, bh)) in p.buttons.iter().zip(&sizes) {
-            if x + bw > right && x > pad {
-                (x, y) = (pad, y + bh + gap);
-            }
-            let mut q2 = Btn::new(q.key, q.label.clone(), q.look, q.act.clone());
-            q2.off = q.off;
-            under.button(q2, x, y);
-            x += bw + gap;
-        }
+fn reply(j: &Job, env: &Env, room: f32, b: &mut Build, s: &mut Scene) -> (f32, f32) {
+    let (w, x, small) = (wide_for(480.0, env, b), b.px(22.0), b.font(13.0, false));
+    let (inner, low) = (w - 2.0 * x, b.text.line(small));
+    let mut y = b.px(18.0);
+    if !j.request.is_empty() {
+        b.line(("asked", 0), &j.request, small, Role::Soft, x, y, low, inner);
+        y += low + b.px(6.0);
     }
-    let under_h = under.items.iter().map(|i| i.at.bottom()).fold(0.0, f32::max);
-    let foot = if p.field { footer(m, w, b) } else { Vec::new() };
-    let foot_h = foot.iter().map(|i| i.at.bottom()).fold(0.0, f32::max);
-    let below_h = under_h + if under_h > 0.0 { b.px(14.0) } else { 0.0 } + foot_h + if foot_h > 0.0 { b.px(10.0) } else { 0.0 };
-    let (row_h, step_h) = (b.px(44.0).max(b.text.line(b.font(14.0, false)) + b.px(16.0)), b.px(36.0).max(b.text.line(b.font(14.0, false)) + b.px(12.0)));
-    let few = p.rows.len().min(2) as f32 * row_h + if p.steps.is_empty() { 0.0 } else { step_h } + p.gauges.len() as f32 * step_h + b.px(24.0);
-
-    // The header.
-    let mut head = port + 2.0 * top;
-    if p.field {
-        let f = b.font(20.0, false);
-        let (h, mic) = ((b.text.line(f) + b.px(8.0)).max(b.px(36.0)), b.tap_size(36.0));
-        let y = top + ((port - h) / 2.0).round().max(0.0);
-        b.put(("field", 0), R::new(col, y, right - col - mic - b.px(8.0), h), What::Field { hint: "Ask, or say what to do".into(), font: f, boxed: false }, None);
-        b.tap(("mic", 0), R::new(right - mic + b.px(6.0), y + ((h - mic) / 2.0).round(), mic, mic), Icon::Mic, "Speak a request", Act::Speak);
-        head = head.max(y + h + top);
-        if !p.paras.is_empty() {
-            let (h, _) = b.paragraphs(p.paras, col, y + h + b.px(2.0), right - col, 1e6, 0.0);
-            head += h;
+    let disks = gauges(&j.reply).filter(|_| !j.replying).unwrap_or_default();
+    let (f, col, bar) = (b.font(15.0, false), b.px(76.0 * env.text.min(1.6)), b.px(11.0));
+    let l = b.text.line(f);
+    // Without room for the bars, the numbers alone have to do.
+    let brief = y + b.text.line(b.font(24.0, false)) + disks.len() as f32 * (l + low + b.px(9.0)) + b.px(20.0) > room;
+    let words = match disks.len() {
+        0 => j.reply.clone(),
+        _ if brief => String::new(),
+        1 => "Space on your disk".into(),
+        _ => "Space on your disks".into(),
+    };
+    // A short answer is read at a glance; a long one like a page.
+    let mut p = Para::new(("reply", j.id), words.clone(), if words.chars().count() > 260 { 15.0 } else { 20.0 }, Role::Text);
+    (p.at_once, p.lead) = (true, 1.13);
+    let (h, max) = b.paragraphs(vec![p], x, y, inner, room - y - b.px(20.0), env.scroll);
+    s.scroll_max = max;
+    y += h;
+    for (i, (label, used, words)) in disks.into_iter().enumerate() {
+        let k = i as u32;
+        y += b.px(if brief { 2.0 } else { 8.0 });
+        b.line(("disk", k), &label, f, Role::Text, x, y, l, col);
+        if brief {
+            b.line(("free", k), &words, small, Role::Soft, x + col, y, l, inner - col);
+            y += l;
+            continue;
         }
-    } else {
-        let (at, room) = (b.items.len(), (most - below_h - few - 2.0 * top).max(0.0));
-        let (h, max) = b.paragraphs(p.paras, col, top, words_w, room, env.scroll);
-        scene.scroll_max = max;
-        if h < port {
-            // Few words sit in the middle beside the porthole.
-            let by = ((port - h) / 2.0).round();
-            b.items[at..].iter_mut().for_each(|i| i.at.y += by);
-        }
-        head = head.max(h + 2.0 * top);
-        let mut x = right;
-        if beside {
-            x -= total;
-            let mut bx = x;
-            for (q, (bw, bh)) in p.buttons.into_iter().zip(&sizes) {
-                b.button(q, bx, top + ((port - bh) / 2.0).round());
-                bx += bw + gap;
-            }
-            x -= b.px(16.0);
-        }
-        if p.bars {
-            let h = b.px(28.0);
-            b.put(("bars", 0), R::new(x - b.px(78.0), top + ((port - h) / 2.0).round(), b.px(78.0), h), What::Bars, None);
-        }
-        let _ = tall;
+        b.put(("gauge", k), R::new(x + col, y + ((l - bar) / 2.0).round(), inner - col, bar), What::Gauge(used), None);
+        y += l + b.px(1.0);
+        b.line(("free", k), &words, small, Role::Soft, x + col, y, low, inner - col);
+        y += low;
     }
-    b.port(pad, top, port);
-
-    // The list.
-    let mut y = head;
-    let edge = b.px(8.0);
-    let inner = w - 2.0 * edge;
-    let (f, s) = (b.font(14.0, false), b.font(12.0, false));
-    let room = most - y - below_h - 2.0 * edge;
-    let mut rows = p.rows;
-    if p.field && room < row_h {
-        rows.clear();
-    }
-    if !rows.is_empty() || !p.steps.is_empty() || !p.gauges.is_empty() {
-        b.put(("rule", 0), R::new(0.0, y, w, b.px(1.0).max(1.0)), What::Rule, None);
-        y += edge;
-    }
-    // While typing, the box and the modes come first; Enter works without any lines too.
-    let fits = ((room / row_h).floor().max(0.0) as usize).max(!p.field as usize);
-    for (i, r) in rows.into_iter().take(fits).enumerate() {
-        let on = m.pick == Some(i);
-        let at = R::new(edge, y, inner, row_h);
-        if on {
-            b.put(("chosen", 0), at, What::Surface(Role::Raised), None);
-        }
-        let end = if p.numbered { (i + 1).to_string() } else { r.end.to_string() };
-        // Icon, gaps and the end keep their room; the name goes before where it is.
-        let free = inner - b.px(12.0 + 12.0 + 12.0) - icon_size(b.text.line(f)) - b.text.width(&end, s).max(b.px(40.0)) - b.px(48.0);
-        let name = b.text.cut(&r.name, f, free.max(b.px(60.0)));
-        let left = free - b.text.width(&name, f) - b.px(12.0);
-        let place = if left > b.px(50.0) { b.text.cut(&r.place, s, left) } else { String::new() };
-        b.put(("row", i as u32), at, What::Row { icon: r.icon, name, place, end, on, font: f, small: s }, Some(r.act));
-        y += row_h;
-    }
-    if !p.steps.is_empty() {
-        // A long task shows the steps around the current one.
-        let n = p.steps.len();
-        let now = p.steps.iter().position(|s| s.0 == Mark::Now).unwrap_or(0);
-        let z = icon_size(b.text.line(f));
-        let shown = n.min(7).min(((room / step_h).floor() as usize).max(1));
-        let from = now.saturating_sub(shown / 2).min(n - shown);
-        for (i, (mark, words)) in p.steps.into_iter().enumerate().skip(from).take(shown) {
-            let k = i as u32;
-            let (x, mid) = (edge + b.px(12.0), y + (step_h / 2.0).round());
-            let put = |b: &mut Build, d: f32, what| {
-                let d = (z * d / 16.0).round();
-                b.put(("mark", k), R::new(x + ((z - d) / 2.0).round(), mid - (d / 2.0).round(), d, d), what, None);
-            };
-            match mark {
-                Mark::Done => put(b, 16.0, What::Icon(Icon::Tick, Role::Soft)),
-                Mark::Now => put(b, 8.0, What::Dot(Role::Accent)),
-                Mark::Next => put(b, 6.0, What::Dot(Role::Soft)),
-            }
-            let words = if words.is_empty() { "Working out what to do" } else { &words };
-            b.line(("step", k), words, f, if mark == Mark::Next { Role::Soft } else { Role::Text }, x + z + b.px(12.0), y, step_h, inner - z - b.px(36.0));
-            y += step_h;
-        }
-    }
-    let label_w = p.gauges.iter().map(|g| b.text.width(&g.0, f)).fold(0.0, f32::max);
-    let end_w = p.gauges.iter().map(|g| b.text.width(&g.2, f)).fold(0.0, f32::max);
-    for (i, (label, used, words)) in p.gauges.into_iter().enumerate() {
-        let (k, x, h) = (i as u32, pad, b.px(6.0));
-        b.line(("disk", k), &label, f, Role::Text, x, y, step_h, label_w + 1.0);
-        let from = x + label_w + b.px(12.0);
-        let bar = right - end_w - b.px(16.0) - from;
-        if bar > b.px(40.0) {
-            b.put(("gauge", k), R::new(from, y + ((step_h - h) / 2.0).round(), bar, h), What::Gauge(used), None);
-        }
-        b.line(("free", k), &words, f, Role::Soft, right - b.text.width(&words, f), y, step_h, end_w + 1.0);
-        y += step_h;
-    }
-    if y > head {
-        y += edge;
-    }
-    if !foot.is_empty() {
-        b.put(("rule", 1), R::new(0.0, y, w, b.px(1.0).max(1.0)), What::Rule, None);
-    }
-    for (list, after) in [(under.items, b.px(14.0)), (foot, b.px(10.0))] {
-        let h = list.iter().map(|i| i.at.bottom()).fold(0.0, f32::max);
-        for mut i in list {
-            i.at.y += y;
-            b.items.push(i);
-        }
-        if h > 0.0 {
-            y += h + after;
-        }
-    }
-    scene.h = y;
-    scene
+    (w, y + b.px(20.0))
 }
 
-/// Under the text box: the mode and what it means, whether to work in the background, and the way to the settings.
-fn footer(m: &Story, w: f32, b: &Build) -> Vec<Item> {
-    let mut f = Build::new(b.text, b.scale, b.zoom);
-    let (left, right, y, gap) = (f.px(12.0), w - f.px(12.0), f.px(10.0), f.px(12.0));
-    let mut x = left;
-    let mut h = 0.0;
-    for k in [Mode::Preview, Mode::Guide, Mode::Live] {
-        let at = f.button(Btn::new(("mode", k as u32), mode_name(k), Look::Mode(k, k == m.mode), Act::Mode(k)), x, y);
-        (x, h) = (at.right() + f.px(2.0), at.h);
-    }
-    let tap = f.tap_size(28.0).max(h);
-    f.tap(("settings", 0), R::new(right - tap, y + ((h - tap) / 2.0).round(), tap, tap), Icon::Settings, "Settings", Act::Settings);
-    let end = right - tap - f.px(8.0);
-    let words = if m.questions() > 0 { "a question is waiting, Esc shows it" } else { mode_short(m.mode) };
-    let small = f.font(12.0, false);
-    let behind = Btn::new(("behind", 0), "In the background", Look::Switch(m.behind || m.busy()), Act::Behind);
-    let (sw, sh) = f.button_size(&behind.label, behind.look);
-    let words_w = f.text.width(words, small);
-    x += f.px(8.0);
-    if x + sw <= end {
-        f.button(behind, end - sw, y + ((h - sh) / 2.0).round());
-        if x + words_w + gap + sw <= end {
-            f.line(("mode help", 0), words, small, Role::Soft, x, y, h, words_w + 1.0);
-        }
-    } else {
-        f.button(behind, left + f.px(8.0), y + h + f.px(8.0));
-    }
-    f.items
-}
-
-fn jobs(m: &Story, env: &Env, b: &mut Build) -> Scene {
-    let w = wide_for(560.0, env, b);
-    let (pad, top, port) = (b.px(PAD), b.px(14.0), b.px(PORT));
-    let close = Btn::new(("close", 0), "Close", Look::Plain, Act::Close);
-    let (cw, ch) = b.button_size("Close", Look::Plain);
-    let head = port + 2.0 * top;
-    b.port(pad, top, port);
-    let col = pad + port + b.px(16.0);
-    b.line(("title", 0), "In the background", b.font(16.0, true), Role::Text, col, top, port, w - pad - cw - b.px(12.0) - col);
-    b.button(close, w - pad - cw, top + ((port - ch) / 2.0).round());
-    b.put(("rule", 0), R::new(0.0, head, w, b.px(1.0).max(1.0)), What::Rule, None);
-    let mut y = head + b.px(8.0);
-    let (f1, f2) = (b.font(14.0, false), b.font(12.0, false));
+fn jobs(m: &Story, env: &Env, room: f32, b: &mut Build) -> (f32, f32) {
+    let (w, pad) = (wide_for(400.0, env, b), b.px(17.0));
+    let (f1, f2) = (b.font(15.0, false), b.font(13.0, false));
     let (l1, l2) = (b.text.line(f1), b.text.line(f2));
-    let row = (l1 + l2 + b.px(14.0)).max(b.px(52.0));
-    let fits = ((env.room.1 * 0.80 - y - b.px(8.0)) / row).floor().max(1.0) as usize;
+    let (row, col, cells) = (l1 + l2 + b.px(19.0), pad + b.px(43.0 + 12.0), b.px(11.0));
+    let mut y = b.px(7.0);
+    let fits = ((room - 2.0 * y) / row).floor().max(1.0) as usize;
+    let size = b.button_size("Stop", Look::Plain);
+    let space = w - col - pad - size.0 - b.px(12.0);
     for j in m.jobs.iter().filter(|j| j.active() && j.behind).take(fits) {
-        let (sw, sh) = b.button_size("Stop", Look::Plain);
-        let room = w - 2.0 * pad - sw - b.px(12.0);
-        let from = y + ((row - l1 - l2 - b.px(2.0)) / 2.0).round();
-        b.line(("job", j.id), &j.request, f1, Role::Text, pad, from, l1, room);
+        let from = y + b.px(9.0);
+        b.put(("progress", j.id), R::new(pad, y + ((row - cells) / 2.0).round(), b.px(43.0), cells), What::Progress(share(j)), None);
+        b.line(("job", j.id), &j.request, f1, Role::Text, col, from, l1, space);
         let who = if j.other { "For another app. " } else { "" };
         let s = if j.of > 1 { format!("{who}Step {} of {}. {}", j.number, j.of, j.step) } else if j.step.is_empty() { format!("{who}Working out what to do") } else { format!("{who}{}", j.step) };
-        b.line(("job step", j.id), &s, f2, Role::Soft, pad, from + l1 + b.px(2.0), l2, room);
-        b.button(Btn::new(("stop job", j.id), "Stop", Look::Plain, Act::Stop(Some(j.id))), w - pad - sw, y + ((row - sh) / 2.0).round());
+        b.line(("job step", j.id), &s, f2, Role::Soft, col, from + l1 + b.px(1.0), l2, space);
+        b.button(Btn::new(("stop job", j.id), "Stop", Look::Plain, Act::Stop(Some(j.id))), w - pad - size.0, y + ((row - size.1) / 2.0).round());
+        b.say(format!("Stop: {}", j.request));
         y += row;
     }
-    Scene { w, h: y + b.px(8.0), radius: b.px(20.0), shoulder: b.px(SHOULDER), first: Some(("close", 0)), ..Default::default() }
+    if m.behind_count() == 0 {
+        b.line(("none", 0), "Nothing is running", f1, Role::Text, pad, y, row, w - 2.0 * pad);
+        y += row;
+    }
+    (w, y + b.px(7.0))
 }
 
 #[cfg(test)]
@@ -923,20 +961,26 @@ mod tests {
 
     fn check(name: &str, s: &Scene, env: &Env) {
         let label = format!("{name} on {:?} at {} with text {}", env.room, env.scale, env.text);
-        let left = -s.w * env.place - 1.0;
-        let whole = R::new(left, 0.0, s.w + 2.0, s.h + 1.0);
-        assert!(s.w <= env.room.0 && s.h <= env.room.1, "{label}: {} x {} is larger than the screen", s.w, s.h);
+        // Where the screen's edges are, measured from the point the island hangs from.
+        let side = (SIDE * env.scale).round();
+        let screen = R::new(-(side + (env.room.0 - 2.0 * side) * env.place), 0.0, env.room.0, env.room.1 - (TOP * env.scale).round());
+        let within = |a: &R, b: &R| a.x >= b.x - 1.0 && a.right() <= b.right() + 1.0 && a.y >= b.y - 1.0 && a.bottom() <= b.bottom() + 1.0;
+        let all = s.bounds();
+        assert!(within(&all, &screen), "{label}: {all:?} is not on the screen {screen:?}");
+        for (n, c) in s.cards.iter().enumerate() {
+            assert!(s.cards[n + 1..].iter().all(|d| !c.at.overlaps(&d.at)), "{label}: boxes overlap");
+        }
         let acts: Vec<_> = s.items.iter().filter(|i| i.act.is_some()).collect();
         for i in &s.items {
-            if i.key.0.starts_with("bubble") {
-                continue;
-            }
             let at = i.clip.unwrap_or(i.at);
-            assert!(at.x >= whole.x && at.right() <= whole.right() && at.y >= 0.0 && at.bottom() <= whole.bottom(), "{label}: {:?} sticks out: {at:?} of {whole:?}", i.key);
+            let alone = matches!(i.what, What::Chip { .. } | What::Bubble { .. });
+            let home = s.cards.iter().filter(|c| c.at.overlaps(&at)).collect::<Vec<_>>();
+            assert!(if alone { home.is_empty() } else { home.len() == 1 && within(&at, &home[0].at) }, "{label}: {:?} sticks out: {at:?}", i.key);
             if let What::Text { lines, .. } = &i.what {
                 assert!(!lines.is_empty() && lines.iter().any(|l| l.chars().count() > 1 || l.chars().all(char::is_numeric)), "{label}: {:?} says nothing", i.key);
                 for a in &acts {
-                    assert!(matches!(a.what, What::Hit(_)) || !at.overlaps(&a.at), "{label}: {:?} runs into {:?}", i.key, a.key);
+                    let under = matches!(a.what, What::Hit(_) | What::Button { look: Look::Toggle(_), .. });
+                    assert!(under || !at.overlaps(&a.at), "{label}: {:?} runs into {:?}", i.key, a.key);
                 }
             }
         }
@@ -946,16 +990,17 @@ mod tests {
                 assert!(!a.at.grow(-0.5).overlaps(&b.at.grow(-0.5)), "{label}: {:?} covers {:?}", a.key, b.key);
             }
         }
+        let count = |k: &str| s.items.iter().filter(|i| i.key.0 == k).count();
         if name.starts_with("typing") {
-            let modes = s.items.iter().filter(|i| i.key.0 == "mode").count();
-            assert_eq!(modes, 3, "{label}: the mode switch is missing");
+            assert_eq!(count("menu"), 1, "{label}: no way to the modes");
         }
-        assert_eq!(s.items.iter().filter(|i| i.what == What::Port).count(), 1, "{label}: one porthole, always");
+        assert_eq!(count("mode"), if name == "typing with the menu" { 3 } else { 0 }, "{label}: the modes are in the menu, all of them");
+        assert_eq!(s.items.iter().filter(|i| i.what == What::Mark).count(), 1, "{label}: one mark, always");
         if let Some(f) = s.first {
             assert!(acts.iter().any(|a| a.key == f), "{label}: the keyboard starts on {f:?}, which is not there");
         }
-        if name.starts_with("working") && s.h > 60.0 * env.scale {
-            assert!(acts.iter().any(|a| a.key.0 == "stop"), "{label}: it cannot be stopped");
+        if name.starts_with("working") || name.starts_with("thinking") || name.starts_with("listening") {
+            assert_eq!(count("stop"), 1, "{label}: it cannot be stopped");
         }
         if name.starts_with("asking") {
             assert_eq!(s.first.unwrap().0, "no", "{label}: the keyboard must start on the safe answer");
@@ -978,7 +1023,7 @@ mod tests {
                     }
                     for place in [0.0, 0.5, 1.0] {
                         for near in [false, true] {
-                            let env = Env { room: (w as f32, h as f32), scale, text: zoom, place, scroll: 0.0, now: 9999, near };
+                            let env = Env { room: (w as f32, h as f32), scale, text: zoom, place, scroll: 0.0, now: 9999, near, hide: false };
                             for (name, m) in &states {
                                 check(name, &layout(m, &env, &text), &env);
                                 n += 1;
@@ -993,9 +1038,30 @@ mod tests {
     }
 
     #[test]
+    fn what_stands_side_by_side_shares_one_middle_line() {
+        let text = Text::new();
+        for (scale, zoom) in [(1.0, 1.0), (1.5, 1.0), (2.0, 1.3)] {
+            let env = Env { room: (1920.0 * scale, 1032.0 * scale), scale, text: zoom, place: 0.5, scroll: 0.0, now: 9999, near: false, hide: false };
+            for (name, m) in crate::demo::states().iter().filter(|s| ["done", "result", "result preview", "problem", "working long", "listening to a lot"].contains(&s.0)) {
+                let s = layout(m, &env, &text);
+                let (card, mid) = (s.cards[0].at, |r: &R| r.y + r.h / 2.0);
+                let row: Vec<_> = s.items.iter().filter(|i| card.overlaps(&i.at) && matches!(i.what, What::Mark | What::Button { .. } | What::Tap { .. })).collect();
+                assert!(row.len() > 1, "{name}: {} beside the words", row.len());
+                for i in row {
+                    assert!((mid(&i.at) - mid(&card)).abs() <= 1.0, "{name} at {scale}: {:?} is at {} and the middle at {}", i.key, mid(&i.at), mid(&card));
+                }
+                let words: Vec<_> = s.items.iter().filter(|i| card.overlaps(&i.at) && matches!(i.what, What::Text { .. })).map(|i| i.at).collect();
+                if let (Some(a), Some(b)) = (words.iter().map(|r| r.y).reduce(f32::min), words.iter().map(|r| r.bottom()).reduce(f32::max)) {
+                    assert!(((a + b) / 2.0 - mid(&card)).abs() <= 2.5 * scale, "{name} at {scale}: the words are at {} and the middle at {}", (a + b) / 2.0, mid(&card));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn long_text_scrolls_to_its_end() {
         let text = Text::new();
-        let mut env = Env { room: (1280.0, 672.0), scale: 1.0, text: 1.0, place: 0.5, scroll: 0.0, now: 9999, near: false };
+        let mut env = Env { room: (1280.0, 672.0), scale: 1.0, text: 1.0, place: 0.5, scroll: 0.0, now: 9999, near: false, hide: false };
         let (_, m) = crate::demo::states().into_iter().find(|s| s.0 == "reply long").unwrap();
         let s = layout(&m, &env, &text);
         assert!(s.scroll_max > 100.0);
@@ -1013,5 +1079,61 @@ mod tests {
         for s in ["Disk C: is fine.", "", "Disk C: has 27 GB free of 237 GB. And more.", "Disk C: has x GB free of 237 GB."] {
             assert_eq!(gauges(s), None, "{s}");
         }
+    }
+
+    fn env() -> Env {
+        Env { room: (1920.0, 1032.0), scale: 1.0, text: 1.0, place: 0.5, scroll: 0.0, now: 9999, near: false, hide: false }
+    }
+
+    #[test]
+    fn hidden_only_when_there_is_nothing_to_show() {
+        let text = Text::new();
+        for (name, m) in crate::demo::states() {
+            let s = layout(&m, &Env { hide: true, ..env() }, &text);
+            assert_eq!(s.cards.is_empty() && s.items.is_empty(), m.view() == View::Rest, "{name}");
+        }
+    }
+
+    #[test]
+    fn heard_words_keep_still_and_the_newest_stay_in_view() {
+        use deepdive_types::Event;
+        let text = Text::new();
+        let mut m = Story::default();
+        m.act(Act::Speak, 0);
+        let mut said = String::new();
+        let mut last: Option<(R, R, Vec<String>)> = None;
+        for w in "open the notepad and then write a rather long letter to everyone in the house about the meeting on friday and please do not forget to mention that the door will be locked from six in the evening".split(' ') {
+            said = format!("{said} {w}");
+            // Every other time the last word is still wrong.
+            for heard in [format!("{said}zz"), said.clone()] {
+                m.apply(Event::Hearing { text: heard.clone() }, 0);
+                let s = layout(&m, &env(), &text);
+                let i = s.items.iter().find(|i| i.key.0 == "heard").unwrap();
+                let What::Words { lines, ends, sure, lead, .. } = &i.what else { panic!() };
+                assert_eq!(lines.join(" "), heard.trim());
+                assert!(ends.len() == lines.len() && ends.windows(2).all(|e| e[0] < e[1]));
+                assert!(i.at.h <= 3.0 * lead + 1.0, "at most three lines");
+                assert!(i.at.h >= (lines.len().min(3) as f32) * lead - 1.0, "the newest line shows");
+                let settled: usize = lines.iter().zip(sure).map(|(l, n)| l[..*n].split_whitespace().count()).sum();
+                assert!(settled + 1 >= heard.split_whitespace().count(), "all but the last word have settled");
+                if let Some((pill, at, before)) = &last {
+                    assert_eq!((s.cards[0].at.x, s.cards[0].at.w, i.at.x), (pill.x, pill.w, at.x), "nothing moves sideways");
+                    assert!(i.at.h >= at.h, "a correction does not make it smaller");
+                    let full = before.len().min(lines.len()) - 1;
+                    assert!((0..full).all(|i| lines[i].starts_with(&before[i])), "lines that are full stay as they are");
+                }
+                last = Some((s.cards[0].at, i.at, lines.clone()));
+            }
+        }
+        assert!(last.unwrap().2.len() > 3);
+    }
+
+    #[test]
+    fn a_choice_is_read_out_with_its_number() {
+        let m = crate::demo::states().into_iter().find(|s| s.0 == "asks back").unwrap().1;
+        let env = Env { near: false, hide: false, room: (1920.0, 1032.0), scale: 1.0, text: 1.0, place: 0.5, scroll: 0.0, now: 9999 };
+        let s = layout(&m, &env, &Text::new());
+        let said = |i: &Item| matches!(&i.what, What::Chip { name, place, end, .. } if name == "Studio Two" && place == "App" && end == "2");
+        assert!(s.items.iter().any(said));
     }
 }

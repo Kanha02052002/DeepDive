@@ -7,6 +7,6 @@ license.workspace = true
 [dependencies]
 deepdive-types.workspace = true
 tiny-skia.workspace = true
-windows = { workspace = true, features = ["Win32_UI_Controls"] }
+windows = { workspace = true, features = ["Win32_UI_Controls", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemServices"] }
 # Already part of `windows`; its `implement` macro needs it by name.
 windows-core = "0.58"

@@ -3,6 +3,7 @@
 /target*/
 /app/target/
 /work/
+/graphify-out/
 /old/
 __pycache__/
 
@@ -10,11 +11,14 @@ __pycache__/
 /models/
 /runtime/
 /voices/kitten-nano/
+/voices/whisper-tiny/
 
 # What was asked and done on this computer
 /logs/
 /runs/
 *.jsonl
 !/app/crates/models/src/eval.jsonl
+!/app/crates/brain/tests/cases.jsonl
+!/app/crates/voice/tests/said.jsonl
 
 .claude/

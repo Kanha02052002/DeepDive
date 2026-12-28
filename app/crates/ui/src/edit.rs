@@ -12,8 +12,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices, Name_Property_GUID};
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETPASSWORDCHAR};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP};
+use windows::Win32::UI::Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS, EM_SETPASSWORDCHAR, EM_SETSEL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct One {
@@ -66,11 +66,24 @@ pub fn colours(dc: WPARAM) -> LRESULT {
     })
 }
 
-pub fn make(parent: HWND, hint: &str, name: &str, secret: bool) -> windows::core::Result<HWND> {
-    let mut style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-    if secret {
-        style |= WINDOW_STYLE(ES_PASSWORD as u32);
-    }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Longer text moves along inside.
+    Line,
+    /// Longer text goes on in the next line, so all of it can be read; `lines` says how tall the field has to be.
+    Whole,
+    Secret,
+}
+
+pub fn make(parent: HWND, hint: &str, name: &str, kind: Kind) -> windows::core::Result<HWND> {
+    let secret = kind == Kind::Secret;
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WINDOW_STYLE(match kind {
+            Kind::Line => ES_AUTOHSCROLL,
+            Kind::Whole => ES_MULTILINE | ES_AUTOVSCROLL,
+            Kind::Secret => ES_AUTOHSCROLL | ES_PASSWORD,
+        } as u32);
     unsafe {
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), None, style, 0, 0, 10, 10, parent, None, instance(), None)?;
         SendMessageW(h, EM_SETMARGINS, WPARAM(3), LPARAM(0));
@@ -111,7 +124,25 @@ pub fn text(h: HWND) -> String {
     unsafe {
         let mut b = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
         let n = GetWindowTextW(h, &mut b) as usize;
-        String::from_utf16_lossy(&b[..n])
+        // Every field holds one line of text, however many it is shown in; pasted line ends count as spaces.
+        let s = String::from_utf16_lossy(&b[..n]);
+        if s.contains(['\r', '\n']) { s.split(['\r', '\n']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ") } else { s }
+    }
+}
+
+/// In how many lines the text stands at the field's present width.
+pub fn lines(h: HWND) -> u32 {
+    unsafe { SendMessageW(h, windows::Win32::UI::Controls::EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0.max(1) as u32 }
+}
+
+/// Scrolls back to the first line, after a field has grown to hold everything.
+pub fn to_top(h: HWND) {
+    use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_LINESCROLL};
+    unsafe {
+        let first = SendMessageW(h, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0)).0;
+        if first > 0 {
+            SendMessageW(h, EM_LINESCROLL, WPARAM(0), LPARAM(-first));
+        }
     }
 }
 
@@ -121,6 +152,17 @@ pub fn set(h: HWND, s: &str) {
         let n = s.encode_utf16().count();
         SendMessageW(h, windows::Win32::UI::Controls::EM_SETSEL, WPARAM(n), LPARAM(n as isize));
         let _ = InvalidateRect(h, None, true);
+    }
+}
+
+/// Shows the text from its beginning, unless someone is typing there. A box keeps the scrolling it had when it was smaller.
+pub fn from_start(h: HWND) {
+    use windows::Win32::UI::{Controls::{EM_SCROLLCARET, EM_SETSEL}, Input::KeyboardAndMouse::GetFocus};
+    unsafe {
+        if GetFocus() != h {
+            SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(0));
+            SendMessageW(h, EM_SCROLLCARET, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -156,6 +198,50 @@ pub fn take_secret<T>(h: HWND, f: impl FnOnce(&str) -> T) -> T {
 
 const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
+/// Where the word before `at` begins, or the one after it ends: spaces next to the cursor, then letters or marks.
+fn word_edge(units: &[u16], at: usize, back: bool) -> usize {
+    let kind = |u: u16| match char::from_u32(u as u32) {
+        Some(c) if c.is_whitespace() => 0,
+        Some(c) if !c.is_alphanumeric() && c != '_' && c != '\'' && c.is_ascii() => 1,
+        _ => 2, // letters, and halves of characters that take two units
+    };
+    let (mut at, mut run) = (at.min(units.len()), 0);
+    loop {
+        let next = if back { at.checked_sub(1) } else { Some(at).filter(|a| *a < units.len()) };
+        let Some(k) = next.map(|i| kind(units[i])) else { return at };
+        if run != 0 && k != run {
+            return at;
+        }
+        run = k;
+        at = if back { at - 1 } else { at + 1 };
+    }
+}
+
+/// Ctrl+Backspace and Ctrl+Delete. Windows' field has neither: it writes a square for the first.
+fn remove_word(h: HWND, back: bool) {
+    unsafe {
+        let (mut from, mut to) = (0u32, 0u32);
+        SendMessageW(h, EM_GETSEL, WPARAM(&mut from as *mut u32 as usize), LPARAM(&mut to as *mut u32 as isize));
+        if from == to {
+            let len = GetWindowTextLengthW(h).max(0) as usize;
+            // In a secret everything on that side goes: where its words end is nobody's business.
+            let edge = if SendMessageW(h, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0 != 0 {
+                if back { 0 } else { len }
+            } else {
+                let mut units = vec![0u16; len + 1];
+                let n = GetWindowTextW(h, &mut units) as usize;
+                word_edge(&units[..n], from as usize, back)
+            };
+            SendMessageW(h, EM_SETSEL, WPARAM((from as usize).min(edge)), LPARAM((from as usize).max(edge) as isize));
+        }
+        // It can be undone with Ctrl+Z.
+        SendMessageW(h, EM_REPLACESEL, WPARAM(1), LPARAM(w!("").as_ptr() as isize));
+        if GetWindowTextLengthW(h) == 0 {
+            let _ = InvalidateRect(h, None, true);
+        }
+    }
+}
+
 extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     let special = |k: usize| [VK_RETURN, VK_ESCAPE, VK_TAB].iter().any(|v| v.0 as usize == k);
     let arrow = |k: usize| (k == VK_UP.0 as usize || k == VK_DOWN.0 as usize) && ALL.with_borrow(|a| a.get(&(h.0 as isize)).is_some_and(|o| o.arrows));
@@ -168,7 +254,21 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
             pump();
             return LRESULT(0);
         }
+        // With Alt it is AltGr, which writes letters on many keyboards.
+        WM_KEYDOWN if unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0 } => match wp.0 {
+            0x41 => {
+                unsafe { SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(-1)) };
+                return LRESULT(0);
+            }
+            k if k == VK_BACK.0 as usize || k == VK_DELETE.0 as usize => {
+                remove_word(h, k == VK_BACK.0 as usize);
+                return LRESULT(0);
+            }
+            _ => {}
+        },
         WM_CHAR if matches!(wp.0, 9 | 13 | 27) => return LRESULT(0), // or it would beep
+        // What Ctrl+A and Ctrl+Backspace leave behind as characters.
+        WM_CHAR if matches!(wp.0, 1 | 0x7F) => return LRESULT(0),
         _ => {}
     }
     let Some(before) = ALL.with_borrow(|a| a.get(&(h.0 as isize)).map(|o| o.before)) else {
@@ -234,5 +334,90 @@ mod tests {
         let mut b = [7u8; 9];
         wipe(&mut b);
         assert_eq!(b, [0; 9]);
+    }
+
+    #[test]
+    fn the_usual_shortcuts_work_in_every_field() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+        // Only this thread's own idea of the keyboard changes; no key is sent to anything.
+        let hold = |control: bool, alt: bool| unsafe {
+            let mut keys = [0u8; 256];
+            keys[VK_CONTROL.0 as usize] = if control { 0x80 } else { 0 };
+            keys[VK_MENU.0 as usize] = if alt { 0x80 } else { 0 };
+            SetKeyboardState(&keys).unwrap();
+        };
+        let press = |h: HWND, k: u16, char: usize| unsafe {
+            SendMessageW(h, WM_KEYDOWN, WPARAM(k as usize), LPARAM(1));
+            SendMessageW(h, WM_CHAR, WPARAM(char), LPARAM(1));
+        };
+        for kind in [Kind::Line, Kind::Whole, Kind::Secret] {
+            let h = make(HWND_MESSAGE, "", "Field", kind).unwrap();
+            set_font(h, Font { px: 14, ..Default::default() });
+            hold(true, false);
+            if kind != Kind::Secret {
+                set(h, "can you search, for cafés  ");
+                for want in ["can you search, for ", "can you search, ", "can you search", "can you ", "can ", "", ""] {
+                    press(h, VK_BACK.0, 0x7F);
+                    assert_eq!(text(h), want);
+                }
+                set(h, "red shoes");
+                unsafe { SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(0)) };
+                unsafe { SendMessageW(h, WM_KEYDOWN, WPARAM(VK_DELETE.0 as usize), LPARAM(1)) };
+                assert_eq!(text(h), " shoes");
+                unsafe { SendMessageW(h, WM_UNDO, WPARAM(0), LPARAM(0)) };
+                assert_eq!(text(h), "red shoes");
+            }
+            // All of it is chosen, so the next key replaces it.
+            set(h, "one two");
+            press(h, 0x41, 1);
+            hold(false, false);
+            press(h, 0x58, 'x' as usize);
+            assert_eq!(text(h), "x");
+            hold(true, false);
+            set(h, "secret words here");
+            press(h, 0x41, 1);
+            press(h, VK_BACK.0, 0x7F);
+            assert_eq!(text(h), "", "with something chosen, only that goes");
+            if kind == Kind::Secret {
+                set(h, "secret words here");
+                press(h, VK_BACK.0, 0x7F);
+                assert_eq!(text(h), "", "and it does not tell where a word ends");
+            }
+            // AltGr+A is a letter on some keyboards.
+            hold(true, true);
+            set(h, "zl");
+            press(h, 0x41, 'ą' as usize);
+            assert_eq!(text(h), "zlą");
+            hold(false, false);
+            let _ = unsafe { DestroyWindow(h) };
+        }
+    }
+
+    #[test]
+    fn a_long_name_can_be_read_whole() {
+        const NAME: &str = "nvidia/nemotron-3.5-super-vl:free";
+        unsafe {
+            // Hidden fields of the test's own; nothing appears on screen.
+            let kind = |k| make(HWND_MESSAGE, "", "Model", k).unwrap();
+            let (whole, line) = (kind(Kind::Whole), kind(Kind::Line));
+            for h in [whole, line] {
+                set_font(h, Font { px: 14, ..Default::default() });
+                let _ = SetWindowPos(h, None, 0, 0, 120, 19, SWP_NOZORDER | SWP_NOACTIVATE);
+                set(h, NAME);
+                assert_eq!(text(h), NAME, "how it is shown changes nothing about what it is");
+            }
+            let n = lines(whole);
+            assert!((2..=3).contains(&n), "{n}");
+            assert_eq!(lines(line), 1);
+            // Made as tall as it says, nothing is out of sight, wherever the cursor is.
+            let _ = SetWindowPos(whole, None, 0, 0, 120, 19 * n as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            to_top(whole);
+            assert_eq!(SendMessageW(whole, windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0)).0, 0);
+            let _ = SetWindowPos(whole, None, 0, 0, 600, 19, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert_eq!(lines(whole), 1, "it shrinks again with room");
+            let _ = SetWindowTextW(whole, w!("notepad,\r\noutlook"));
+            assert_eq!(text(whole), "notepad, outlook");
+            let _ = (DestroyWindow(whole), DestroyWindow(line));
+        }
     }
 }

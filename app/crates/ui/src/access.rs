@@ -82,17 +82,23 @@ pub fn describe(items: &[Item], x: f32, y: f32, focus: Option<Key>) -> Vec<Node>
                 What::Button { label, look, .. } => (
                     label.replace('\n', " "),
                     match look {
-                        Look::Mode(_, on) | Look::Pick(on) | Look::Nav(_, on) => Role::Choice(*on),
+                        Look::Pick(on) | Look::Nav(_, on) => Role::Choice(*on),
                         Look::Switch(on) | Look::Toggle(on) => Role::Switch(*on),
-                        Look::Value(open) => Role::List(*open),
+                        Look::Value(open) | Look::Mode(open) => Role::List(*open),
                         _ => Role::Button,
                     },
                 ),
                 What::Hit(name) => (name.clone(), Role::Button),
                 What::Tap { name, .. } => (name.to_string(), Role::Button),
-                What::Row { name, place, end, on, .. } => {
+                What::Words { lines, .. } => (lines.join(" "), Role::Words),
+                What::Chip { name, place, end, on, .. } => {
                     let all = [name.as_str(), place, end].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-                    (all.join(", "), Role::Choice(*on))
+                    (all.join(", "), if i.act.is_some() { Role::Choice(*on) } else { Role::Words })
+                }
+                What::Bubble { count, .. } => (count.clone(), Role::Button),
+                What::Entry { name, help, on, .. } => {
+                    let name = if help.is_empty() { name.clone() } else { format!("{name}, {help}") };
+                    (name, on.map_or(Role::Button, Role::Choice))
                 }
                 _ => return None,
             };

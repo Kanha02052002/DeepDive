@@ -15,18 +15,24 @@ fn system(raw: &str, shown: &str, what: &[(System, u32)]) -> Option<Step> {
 fn volume(s: &str, raw: &str) -> Option<Step> {
     use System::*;
     const NAMES: &[&str] = &["the volume", "volume", "the sound", "sound", "my volume"];
+    const BIT: &[&str] = &["a little bit", "a little", "a bit", "slightly", "just a bit"];
+    let (s, much) = match lead(s, BIT).map(|(_, r)| r).or_else(|| tail(s, BIT).map(|(r, _)| r)) {
+        Some(rest) => (rest, 2),
+        None => (s, 5),
+    };
     if let Some((_, rest)) = lead(s, &["set", "change", "turn", "put"]).and_then(|(_, r)| lead(r, NAMES)).or_else(|| lead(s, NAMES)) {
         let rest = lead(rest, &["up to", "down to", "to", "at"]).map_or(rest, |(_, r)| r);
         let number = tail(rest.trim_end_matches(['%', ' ']), &["percent"]).map_or(rest.trim_end_matches(['%', ' ']), |(r, _)| r);
-        if let Ok(n) = number.parse::<u32>() {
+        let named = if is(number, &["half", "halfway", "the middle"]) { Some(50) } else if is(number, &["full", "max", "maximum", "the maximum"]) { Some(100) } else { None };
+        if let Some(n) = named.or_else(|| crate::steps::number(number)) {
             let n = n.min(100);
             return system(raw, &format!("set the volume to {n}%"), &[(SetVolume, n)]);
         }
         if is(rest, &["up", "higher", "louder"]) {
-            return system(raw, "turn the volume up", &[(VolumeUp, 5)]);
+            return system(raw, "turn the volume up", &[(VolumeUp, much)]);
         }
         if is(rest, &["down", "lower", "quieter"]) {
-            return system(raw, "turn the volume down", &[(VolumeDown, 5)]);
+            return system(raw, "turn the volume down", &[(VolumeDown, much)]);
         }
         if is(rest, &["off"]) {
             return system(raw, "turn the sound off", &[(Mute, 1)]);
@@ -37,10 +43,10 @@ fn volume(s: &str, raw: &str) -> Option<Step> {
     }
     let after = |verbs: &[&'static str]| lead(s, verbs).is_some_and(|(_, r)| is(r, NAMES));
     if after(&["turn up", "increase", "raise"]) || is(s, &["louder", "make it louder", "turn it up"]) {
-        return system(raw, "turn the volume up", &[(VolumeUp, 5)]);
+        return system(raw, "turn the volume up", &[(VolumeUp, much)]);
     }
     if after(&["turn down", "decrease", "reduce", "lower"]) || is(s, &["quieter", "make it quieter", "turn it down"]) {
-        return system(raw, "turn the volume down", &[(VolumeDown, 5)]);
+        return system(raw, "turn the volume down", &[(VolumeDown, much)]);
     }
     if after(&["mute", "turn off"]) || is(s, &["mute the computer", "mute my computer", "mute the pc"]) {
         return system(raw, "turn the sound off", &[(Mute, 1)]);

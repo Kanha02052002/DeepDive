@@ -709,11 +709,39 @@ fn stopping_takes_effect_within_50_ms() {
     // While the program is still loading, and by the person taking over.
     r.desk.with(|w| w.ready.extend([Ready::StillChanging; 100]));
     r.send("click Export", Mode::Live, false, From::Person);
-    times.push(("loading", time_to_stop(&mut r, |h| h.takeover("you moved the mouse"))));
+    times.push(("loading", time_to_stop(&mut r, |h| h.hands("you moved the mouse"))));
     has(&r.notes(), "Stopped because you moved the mouse.");
     println!("ms to stop: {times:?}");
     assert!(times.iter().all(|t| t.1 < 50), "{times:?}");
     assert!(r.did().is_empty());
+}
+
+/// The hand that pressed "Do it" is still moving while the app opens.
+#[test]
+fn a_moving_hand_does_not_stop_what_is_only_opening() {
+    let nudged = |request: &str, how: fn(&Handle)| {
+        let mut r = rig();
+        r.desk.with(|w| w.apps = vec!["Camera".into()]);
+        r.send(request, Mode::Live, false, From::Person);
+        while r.did().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        how(&r.handle);
+        r.desk.with(|w| w.windows.push((window(7, "Camera", "camera"), vec![])));
+        (r.finished(), r.notes())
+    };
+    let hands = |h: &Handle| h.hands("you moved the mouse");
+    let (ok, notes) = nudged("can you open Camera for me?", hands);
+    assert!(ok);
+    has(&notes, "Opened \"Camera\"");
+    // More would follow, so the person's hands come first.
+    let (ok, notes) = nudged("open Camera then press enter", hands);
+    assert!(!ok);
+    has(&notes, "Stopped because you moved the mouse.");
+    // Esc twice always stops.
+    let (ok, notes) = nudged("open Camera", |h| h.takeover("you pressed Esc twice"));
+    assert!(!ok);
+    has(&notes, "Stopped because you pressed Esc twice.");
 }
 
 #[test]
@@ -1558,4 +1586,99 @@ fn a_picked_app_is_never_read_as_a_request() {
     r.handle.send(Command::App { name: "draw.io".into(), mode: Mode::Preview });
     r.finished();
     assert_eq!(r.did().len(), 3);
+}
+
+#[test]
+fn a_misspelled_name_still_finds_it() {
+    let mut r = rig();
+    r.desk.with(|w| w.files = vec![
+        FoundFile { path: "D:\\Games\\Cyberpunk 2077".into(), folder: true, ..Default::default() },
+        FoundFile { path: "D:\\Films\\Steampunk.mkv".into(), ..Default::default() },
+    ]);
+    assert!(r.run("can you see any folder with name Cypberpunk"));
+    has(&r.notes(), "Nothing is called 'cypberpunk'");
+    has(&replies(&r), "but this is close. I found Cyberpunk 2077");
+    assert!(r.run("show it"));
+    assert_eq!(r.did(), ["reveal D:\\Games\\Cyberpunk 2077"]);
+    // The right spelling needs no second look, and nothing alike is said plainly.
+    r.desk.with(|w| w.searches.clear());
+    assert!(r.run("find the folder named cyberpunk"));
+    assert_eq!(r.desk.with(|w| w.searches.len()), 1);
+    assert!(!r.run("find the folder named quarterly"));
+    has(&r.notes(), "nothing close to it");
+}
+
+#[test]
+fn a_model_hands_over_what_only_the_computer_knows() {
+    let (mut r, _) = planning(&["DO: find the folder named Taxes"]);
+    r.desk.with(|w| w.files = vec![FoundFile { path: "C:\\Me\\Taxes".into(), folder: true, ..Default::default() }]);
+    assert!(r.run("what happened to the place where my tax things were?"));
+    has(&replies(&r), "I found Taxes");
+    assert!(!replies(&r).contains("DO:"), "{}", replies(&r));
+    // An answer stays an answer.
+    let (mut r, _) = planning(&["Canberra."]);
+    assert!(r.run("what is the capital of Australia?"));
+    has(&replies(&r), "Canberra.");
+    // Another program gets no such hand-over.
+    let (mut r, _) = planning(&["DO: find the folder named Taxes"]);
+    r.send("what is a zebra?", Mode::Live, false, From::Program);
+    r.finished();
+    assert!(r.desk.with(|w| w.searches.is_empty()));
+}
+
+// ---- how people say things (see sense.rs) ------------------------------------------------------------------------
+
+#[test]
+fn talk_goes_on_from_what_was_done() {
+    let mut r = rig();
+    // What a control was turned on by is what "it" turns off.
+    assert!(r.run("turn on Dark theme"));
+    assert!(r.run("ok, turn it off again") || r.run("turn it off"), "{}", r.notes());
+    assert_eq!(r.did(), ["press Dark theme", "press Dark theme"]);
+    // Taking something back needs something to take back.
+    let mut r = rig();
+    assert!(r.run("no, click Bold"));
+    assert!(r.run("no, I meant Italic"));
+    assert_eq!(r.did(), ["press Bold", "press Italic"]);
+    // Another program has no share in the person's talk.
+    r.send("do that again", Mode::Live, false, From::Program);
+    r.finished();
+    assert_eq!(r.did().len(), 2);
+    // A preview does nothing, so there is nothing to repeat.
+    let mut r = rig();
+    r.send("click Bold", Mode::Preview, false, From::Person);
+    r.finished();
+    r.send("no, Italic", Mode::Preview, false, From::Person);
+    r.finished();
+    assert!(r.did().is_empty());
+}
+
+#[test]
+fn what_was_named_is_never_swapped() {
+    // The model is very sure of the wrong thing: the person is asked, and told why.
+    let mut r = picking("Italic", 0.99);
+    r.send("click Export", Mode::Live, false, From::Person);
+    r.asked();
+    assert!(r.did().is_empty());
+    r.send("no", Mode::Live, false, From::Person);
+    assert!(!r.finished());
+    assert!(r.did().is_empty());
+    // "Don't" never picks anything, whatever follows.
+    let mut r = picking("Bold", 0.99);
+    r.run("don't you dare touch that thick one");
+    assert!(r.did().is_empty(), "{:?}", r.did());
+}
+
+#[test]
+fn a_no_answers_a_question_and_ends_nothing_else() {
+    let mut r = rig();
+    r.send("wait until Bold is gone", Mode::Live, true, From::Person);
+    std::thread::sleep(Duration::from_millis(60));
+    r.send("click Send", Mode::Live, false, From::Person);
+    r.asked();
+    r.send("no, don't", Mode::Live, true, From::Person);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(r.did().is_empty());
+    assert_eq!(r.handle.sh.background_jobs(), 1, "the watching goes on");
+    r.send("stop", Mode::Live, false, From::Person);
 }

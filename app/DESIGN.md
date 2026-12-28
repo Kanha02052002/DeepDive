@@ -24,8 +24,11 @@
 5. **Undo is honest:** save what was there before acting. Anything that cannot be put back says so.
 6. **Background first:** use control patterns, which leave the person's mouse, keyboard and front window alone. Needing the
    front window is a reported fact, not something done silently.
-7. **Private:** logs hold no typed text, window titles, field contents, key names or keys.
-8. The person always wins: Esc twice, the mouse or a real key stops foreground work, and held input is released.
+7. **Private:** logs hold no typed text, window titles, field contents, key names or keys. The step log (`runs`) holds steps only.
+   The detailed one (`types::trace`, `logs`) also holds requests, answers and file names, with everything after "type", "enter" or
+   "password" replaced by its length, and nothing overheard while waiting for the name. Both stay on this computer.
+8. The person always wins: Esc twice, the mouse or a real key stops foreground work, and held input is released. Only a job whose
+   last step has opened something and waits to see it goes on when the mouse moves (`Handle::hands`): it sends no more input.
 9. Names, artwork, colours and layout are DeepDive's own.
 10. **Approval:** an answer must carry the id of the question it answers, and only the island or the command line may answer.
     Requests from other programs (`From::Program`) run at most in the mode the person set, and their risky steps ask the person.
@@ -81,8 +84,9 @@ pub fn found() -> Vec<Found>;                // which local servers answer, prob
 pub mod http;                                // small WinHTTP client with streaming and cancel; `links` uses it too
 
 // voice
-pub struct Voice;  // new(&config::Voice, emit), prepare(names, apps), listen(bool), speak(&str, Tone), sample(), hush()
+pub struct Voice;  // new(&config::Voice, log, days, emit), prepare(names, apps), listen(bool), try_name(Option<&str>), speak(&str, Tone), sample(), hush()
 pub fn has_kitten() -> bool;                 // `voices\kitten-nano` is there; otherwise Windows' voice speaks
+pub fn can_wake() -> bool;                   // `voices\whisper-tiny` is there; otherwise Windows' recogniser listens, and no wake name
 pub fn helper() -> i32;                      // body of the helper process: `deepdive-app.exe voice-helper`
 
 // ui

@@ -64,6 +64,10 @@ pub struct Voice {
     pub wake: bool,
     /// What the person calls DeepDive. Only used while `wake` is on.
     pub name: String,
+    /// Other ways that name was heard when the person tried it out, which count as the name too.
+    pub sounds: Vec<String>,
+    /// Starts at once with what was heard, also when it is not sure. Otherwise unsure words wait in the box to be checked.
+    pub send: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -85,6 +89,10 @@ pub struct Look {
     /// Off also when Windows' own animation setting is off.
     pub motion: bool,
     pub companion: bool,
+    /// Its mark: "dots", "brackets" or "scope".
+    pub mark: String,
+    /// Nothing is on screen while it has nothing to do.
+    pub hide: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +115,8 @@ pub struct Config {
     pub look: Look,
     pub links: Links,
     pub keep_logs_days: u32,
+    /// Writes down what each part did (see `trace`), to find out later why something went wrong.
+    pub detailed_logs: bool,
 }
 
 impl Default for Models {
@@ -117,12 +127,12 @@ impl Default for Models {
 }
 impl Default for Voice {
     fn default() -> Self {
-        Self { talk_back: false, language: "en-US".into(), rate: 1, speaker: "moods".into(), wake: false, name: "Deep Dive".into() }
+        Self { talk_back: false, language: "en-US".into(), rate: 1, speaker: "moods".into(), wake: false, name: "Deep Dive".into(), sounds: vec![], send: false }
     }
 }
 impl Default for Look {
     fn default() -> Self {
-        Self { place: "centre".into(), follow_screen: true, motion: true, companion: true }
+        Self { place: "centre".into(), follow_screen: true, motion: true, companion: true, mark: "dots".into(), hide: false }
     }
 }
 impl Default for Links {
@@ -141,6 +151,7 @@ impl Default for Config {
             look: Look::default(),
             links: Links::default(),
             keep_logs_days: 14,
+            detailed_logs: true,
         }
     }
 }

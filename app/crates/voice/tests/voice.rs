@@ -4,6 +4,7 @@
 use deepdive_types::{config, Event, State, Tone};
 use deepdive_voice::{speak_to_file, Out, Rig, Sentences, Voice};
 use std::{
+    cell::RefCell,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -37,16 +38,18 @@ struct Bench {
     voice: Voice,
     events: Receiver<(Instant, Event)>,
     log: PathBuf,
+    /// Every text that came while the person was still talking.
+    live: RefCell<Vec<(Instant, String)>>,
 }
 
 fn bench(dir: &Path, name: &str, change: impl FnOnce(&mut config::Voice, &mut Rig)) -> Bench {
     let log = dir.join(format!("{name}.log"));
     let mut config = config::Voice { talk_back: true, speaker: "windows".into(), ..Default::default() };
-    let mut rig = Rig { out: Out::Pretend { log: log.clone() }, warm: ms(60_000) };
+    let mut rig = Rig { out: Out::Pretend { log: log.clone() }, warm: ms(60_000), wake_wav: None, live: true, log: std::env::var("VOICE_LOG").is_ok() };
     change(&mut config, &mut rig);
     let (tx, events) = channel();
     let voice = Voice::rigged(&config, move |e| drop(tx.send((Instant::now(), e))), rig);
-    Bench { voice, events, log }
+    Bench { voice, events, log, live: RefCell::default() }
 }
 
 impl Bench {
@@ -54,12 +57,13 @@ impl Bench {
         self.voice.prepare(&list(NAMES), &list(APPS));
         self
     }
-    /// Skips loudness, which arrives all the time.
+    /// Skips loudness, which arrives all the time, and puts aside the words that come while talking.
     fn next(&self, limit: Duration) -> Option<(Instant, Event)> {
         let end = Instant::now() + limit;
         loop {
             match self.events.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok((_, Event::Loudness { .. })) => {}
+                Ok((at, Event::Hearing { text })) => self.live.borrow_mut().push((at, text)),
                 Ok(e) => return Some(e),
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
             }
@@ -103,11 +107,18 @@ impl Bench {
 fn length(wav: &Path) -> Duration {
     Duration::from_secs_f64((fs::metadata(wav).unwrap().len() - 44) as f64 / 32000.0)
 }
+/// Whisper begins like a sentence. Only that first letter may differ; names have to be as they are on screen.
+fn small(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
+}
 fn now() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
 }
 fn made(dir: &Path, text: &str) -> PathBuf {
-    let file = dir.join(format!("{}.wav", text.replace(|c: char| !c.is_alphanumeric(), "_")));
+    // Windows takes no file name longer than 255 letters.
+    let name: String = text.replace(|c: char| !c.is_alphanumeric(), "_").chars().take(80).collect();
+    let file = dir.join(format!("{name}{}.wav", text.len()));
     if !file.exists() {
         speak_to_file(text, &file).unwrap();
     }
@@ -238,13 +249,14 @@ fn waits_for_release(dir: &Path) {
                 loudest = loudest.max(level);
                 assert!((0.0..=1.0).contains(&level));
             }
+            Ok((_, Event::Hearing { .. })) => {}
             other => panic!("before release: {other:?}"),
         }
     }
     println!("  {:.1} loudness readings a second, loudest {loudest:.2}", levels as f64 / 3.0);
     assert!((50..=65).contains(&levels) && loudest > 0.5, "{levels}");
     b.voice.listen(false);
-    assert_eq!(b.heard().1, "click Bold");
+    assert_eq!(small(&b.heard().1), "click Bold");
     assert!(b.next(ms(300)).is_none());
 }
 
@@ -270,7 +282,7 @@ fn pressed_again_at_once(dir: &Path) {
         }
         assert!(start.elapsed() < ms(10_000), "{heard:?}");
     }
-    assert_eq!(heard, ["click Bold", "scroll down"]);
+    assert_eq!(heard.iter().map(|h| small(h)).collect::<Vec<_>>(), ["click Bold", "scroll down"]);
 }
 
 fn names_may_come_late(dir: &Path) {
@@ -285,7 +297,7 @@ fn names_may_come_late(dir: &Path) {
     b.voice.listen(false);
     let (at, text, sure) = b.heard();
     println!("  names 150 ms before release: {text} ({:.0}%), {} ms after release, cold", sure * 100.0, (at - released).as_millis());
-    assert_eq!(text, "click the Dark theme");
+    assert_eq!(small(&text), "click the Dark theme");
 }
 
 fn silence_is_not_a_request(dir: &Path) {
@@ -318,6 +330,378 @@ fn silence_is_not_a_request(dir: &Path) {
     assert_eq!(b.problem(), "Nothing was heard.");
 }
 
+/// Words that are on no button: Windows' old recogniser bent these towards what was on screen.
+fn hears_what_was_said_not_what_is_on_screen(dir: &Path) {
+    let b = bench(dir, "said", |_, _| {}).named();
+    for said in ["can you summarize the last email from my manager", "how much space is left on my computer", "tell me a story about a sailor"] {
+        let (text, sure, took) = b.say(&made(dir, said));
+        println!("  {text} ({:.0}%, {} ms)", sure * 100.0, took.as_millis());
+        assert_eq!(text.to_lowercase().replace(['?', ',', '-'], ""), said);
+    }
+}
+
+/// A pause for thought and a sentence longer than the 30 seconds the model hears at a time.
+fn long_talk_is_heard_to_the_end(dir: &Path) {
+    let b = bench(dir, "long", |_, _| {});
+    let one = "The first part of this message is about the weather in the mountains. ";
+    let file = made(dir, &format!("{}The very last words are purple elephant.", one.repeat(9)));
+    assert!(length(&file) > ms(31_000), "{:?}", length(&file));
+    let (text, _, took) = b.say(&file);
+    println!("  {:.0} s of talk, {} ms: ...{}", length(&file).as_secs_f64(), took.as_millis(), &text[text.len().saturating_sub(60)..]);
+    let text = text.to_lowercase();
+    assert!(text.ends_with("purple elephant") && text.matches("mountains").count() == 9, "{text}");
+}
+
+fn wakes_at_its_name(dir: &Path) {
+    let still = |n: usize| vec![0u8; n * 32];
+    let speech = |s: &str| fs::read(made(dir, s)).unwrap()[44..].to_vec();
+    let wake = |name: &'static str, parts: &[Vec<u8>]| {
+        let file = dir.join(format!("wake-{}.wav", now()));
+        wrap(&file, &parts.concat());
+        (bench(dir, "wake", |c, r| {
+            (c.wake, c.name) = (true, name.into());
+            r.wake_wav = Some(file.clone());
+        }), length(&file))
+    };
+    // Other talk does not wake it; its name does, and what comes in the same breath is not lost.
+    let (b, _) = wake("Deep Dive", &[still(1500), speech("I will be late for dinner tonight."), still(900), speech("The deep blue sea is cold."), still(900), speech("Deep dive.")]);
+    let start = Instant::now();
+    let (at, e) = b.next(ms(20_000)).expect("it never woke");
+    assert_eq!(e, Event::Woken);
+    println!("  woken {:.1} s after the start", (at - start).as_secs_f64());
+    b.voice.listen_to(&made(dir, "open notepad"));
+    b.state(State::Listening);
+    std::thread::sleep(length(&made(dir, "open notepad")));
+    b.voice.listen(false);
+    let (_, text, _) = b.heard();
+    println!("  then heard: {text}");
+    assert_eq!(text.to_lowercase(), "open notepad", "its own name is not part of the request");
+    // All in one breath, as people do: nothing is lost, and it is told that somebody has spoken already.
+    let (b, _) = wake("Deep Dive", &[still(1500), speech("Deep dive, open notepad and type hello."), still(3000)]);
+    assert_eq!(b.next(ms(9000)).expect("it never woke").1, Event::Woken);
+    let quiet = dir.join("quiet.wav");
+    wrap(&quiet, &still(4000));
+    b.voice.listen_to(&quiet);
+    b.state(State::Listening);
+    let (start, mut loud) = (Instant::now(), 0);
+    while start.elapsed() < ms(1500) {
+        if let Ok((_, Event::Loudness { level })) = b.events.recv_timeout(ms(100)) {
+            loud += (level > 0.3) as u32;
+        }
+    }
+    b.voice.listen(false);
+    let (_, text, _) = b.heard();
+    println!("  in one breath: {text}; {loud} loud moments were passed on");
+    // A comma where the speaker pauses is right as well.
+    assert_eq!(text.to_lowercase().replace(',', ""), "open notepad and type hello");
+    assert!(loud >= 10);
+    // The words before and after are somebody else's.
+    let (b, long) = wake("Jarvis", &[still(1000), speech("I read a book about Travis and his service."), still(900), speech("Deep dive."), still(900)]);
+    assert_eq!(b.next(long + ms(3000)), None);
+    let helper = Process::open(b.voice.helper_pid());
+    let (work, wall) = (helper.cpu(), Instant::now());
+    std::thread::sleep(ms(3000));
+    let (idle, big) = ((helper.cpu() - work).as_secs_f64() / wall.elapsed().as_secs_f64() * 100.0, helper.memory());
+    println!("  waiting in a quiet room: {idle:.1}% of one core, {:.0} MB", big.0);
+    assert!(idle < 5.0);
+}
+
+/// The text grows while the person talks, all of it before the final one, and that is the same as without this.
+fn words_appear_while_talking(dir: &Path) {
+    let said = "Write a short message to my brother, tell him that the train arrives at nine, and ask him to bring the blue umbrella.";
+    let file = made(dir, said);
+    let mut finals = Vec::new();
+    for live in [false, true] {
+        let b = bench(dir, "live", |_, r| r.live = live).named();
+        b.say(&made(dir, "scroll down")); // so that the model is loaded
+        b.live.borrow_mut().clear();
+        let helper = Process::open(b.voice.helper_pid());
+        let (work, start) = (helper.cpu(), Instant::now());
+        let (text, sure, took) = b.say(&file);
+        let cost = (helper.cpu() - work).as_secs_f64() / length(&file).as_secs_f64();
+        assert!(b.next(ms(800)).is_none());
+        let live_words = b.live.take();
+        println!("  live words {live}: text {} ms after release, {:.2} s of processor time per second of speech, {:.0} MB", took.as_millis(), cost, helper.memory().0);
+        for (at, t) in &live_words {
+            println!("    {:5} ms: {t}", (*at - start).as_millis());
+        }
+        if live {
+            let sizes: Vec<usize> = live_words.iter().map(|l| l.1.len()).collect();
+            assert!(sizes.len() >= 4 && sizes.windows(2).filter(|w| w[1] > w[0]).count() * 4 >= (sizes.len() - 1) * 3, "{sizes:?}");
+            assert!(live_words[0].0 - start < ms(2500));
+            assert!(live_words.last().unwrap().0 - start < length(&file) + ms(100), "after the release");
+        } else {
+            assert!(live_words.is_empty());
+        }
+        finals.push((text, sure));
+    }
+    assert_eq!(finals[0], finals[1]);
+}
+
+/// The key comes up in the middle of a look, at its very start or between two: the final text comes just as soon.
+fn letting_go_at_any_moment(dir: &Path) {
+    let file = made(dir, "Write a short message to my brother, tell him that the train arrives at nine, and ask him to bring the blue umbrella.");
+    let mut times: [Vec<u128>; 2] = Default::default();
+    let both = [false, true].map(|live| {
+        let b = bench(dir, &format!("moments-{live}"), |_, r| r.live = live).named();
+        b.say(&made(dir, "scroll down"));
+        b.live.borrow_mut().clear();
+        b
+    });
+    // In turns, so that whatever else the computer does is the same for both.
+    for hold in (500..2700).step_by(200) {
+        for (b, times) in both.iter().zip(&mut times) {
+            b.voice.listen_to(&file);
+            b.state(State::Listening);
+            std::thread::sleep(ms(hold));
+            let released = Instant::now();
+            b.voice.listen(false);
+            let ready = b.state(State::Ready);
+            assert!(matches!(b.next(ms(1000)).unwrap().1, Event::Heard { .. } | Event::Note { .. }));
+            assert!(b.live.take().iter().all(|l| l.0 < ready));
+            times.push((ready - released).as_millis());
+        }
+    }
+    println!("  release to text, without live words {:?}\n  with {:?}", times[0], times[1]);
+    let sum = |t: &[u128]| t.iter().sum::<u128>() / t.len() as u128;
+    println!("  on average {} and {} ms", sum(&times[0]), sum(&times[1]));
+    assert!(sum(&times[1]) < sum(&times[0]) + 100, "the final text comes later");
+}
+
+/// Many short requests, or the recordings in DEEPDIVE_CLIPS: with and without live words the same is heard.
+fn live_words_change_nothing(dir: &Path) {
+    let mut files: Vec<PathBuf> = match std::env::var("DEEPDIVE_CLIPS") {
+        Ok(d) => fs::read_dir(Path::new(&d).join("wav")).unwrap().map(|f| f.unwrap().path()).collect(),
+        Err(_) => SAID.iter().map(|s| made(dir, s)).collect(),
+    };
+    files.sort();
+    let part = files.len().div_ceil(4).max(10);
+    let rows: Vec<_> = std::thread::scope(|s| {
+        let all: Vec<_> = files.chunks(part).enumerate().map(|(i, files)| s.spawn(move || {
+            let (with, without) = (bench(dir, &format!("with{i}"), |_, _| {}).named(), bench(dir, &format!("without{i}"), |_, r| r.live = false).named());
+            files.iter().map(|f| {
+                let heard = |b: &Bench| {
+                    b.voice.listen_to(f);
+                    b.state(State::Listening);
+                    std::thread::sleep(length(f));
+                    let released = Instant::now();
+                    b.voice.listen(false);
+                    let ready = b.state(State::Ready);
+                    let got = b.next(ms(1000)).expect("neither words nor a problem").1;
+                    let late = b.live.take().iter().filter(|l| l.0 > ready).count();
+                    (got, ready - released, late)
+                };
+                (f.clone(), heard(&without), heard(&with))
+            }).collect::<Vec<_>>()
+        })).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let mut times: [Vec<Duration>; 2] = Default::default();
+    let mut other = 0;
+    for (f, a, b) in &rows {
+        times[0].push(a.1);
+        times[1].push(b.1);
+        assert_eq!(b.2, 0, "live words after the end");
+        // The key comes up a slice of silence earlier or later from run to run, which moves the confidence by about 0.01.
+        let same = match (&a.0, &b.0) {
+            (Event::Heard { text: t, confidence: c }, Event::Heard { text: u, confidence: d }) => t == u && (c - d).abs() < 0.03,
+            (a, b) => a == b,
+        };
+        if !same {
+            other += 1;
+            println!("  {}: {:?} became {:?}", f.display(), a.0, b.0);
+        }
+    }
+    times.iter_mut().for_each(|t| t.sort());
+    let show = |t: &[Duration]| format!("middle {} ms, worst {} ms", t[t.len() / 2].as_millis(), t[t.len() - 1].as_millis());
+    println!("  {} recordings, {other} heard otherwise; release to text without: {}; with: {}", rows.len(), show(&times[0]), show(&times[1]));
+    assert_eq!(other, 0);
+}
+
+/// Holding the key without a word is not worth any work, however long.
+fn silence_costs_nothing(dir: &Path) {
+    let b = bench(dir, "nothing", |_, _| {}).named();
+    b.say(&made(dir, "scroll down"));
+    b.live.borrow_mut().clear();
+    let mut n = 1u32;
+    let hiss: Vec<u8> = (0..16_000 * 5)
+        .flat_map(|_| {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((n >> 16) as i16 / 200).to_le_bytes()
+        })
+        .collect();
+    for (what, sound) in [("silence", vec![0; hiss.len()]), ("hiss", hiss)] {
+        let file = dir.join("nothing.wav");
+        wrap(&file, &sound);
+        let helper = Process::open(b.voice.helper_pid());
+        b.voice.listen_to(&file);
+        b.state(State::Listening);
+        let work = helper.cpu();
+        std::thread::sleep(ms(4800));
+        let cost = helper.cpu() - work;
+        println!("  {what}: {} ms of processor time in 4.8 s", cost.as_millis());
+        assert!(cost < ms(200));
+        b.voice.listen(false);
+        b.state(State::Ready);
+        assert_eq!(b.problem(), "Nothing was heard.");
+        assert!(b.live.borrow().is_empty());
+    }
+}
+
+/// Later looks cost no more than earlier ones, and what was said first stays.
+fn long_talk_stays_cheap(dir: &Path) {
+    let parts = ["The first thing is a letter to the bank about the lost card.", "Then the garden needs water, because it has not rained for a week.", "After that somebody has to call the school about the trip.",
+        "The car should be washed before the weekend.", "And please find a present for my sister, who likes old books.", "The very last thing is dinner with the neighbours."];
+    let file = made(dir, &parts.join(" "));
+    let run = |live| {
+        let b = bench(dir, "cheap", |_, r| r.live = live);
+        b.say(&made(dir, "scroll down"));
+        b.live.borrow_mut().clear();
+        let helper = Process::open(b.voice.helper_pid());
+        let (work, start) = (helper.cpu(), Instant::now());
+        let (text, _, took) = b.say(&file);
+        println!("  live words {live}: {:.0} s of talk, text {} ms after release, {:.2} s of processor time per second", length(&file).as_secs_f64(), took.as_millis(), (helper.cpu() - work).as_secs_f64() / length(&file).as_secs_f64());
+        (text, start, b.live.take())
+    };
+    let ((plain, ..), (text, start, live)) = (run(false), run(true));
+    assert_eq!(plain, text);
+    let gaps: Vec<u128> = live.windows(2).map(|w| (w[1].0 - w[0].0).as_millis()).collect();
+    println!("  first words {} ms after the start, then every (ms) {gaps:?}\n  last: {}", (live[0].0 - start).as_millis(), live.last().unwrap().1);
+    let last = live.last().unwrap().1.to_lowercase();
+    assert!(["bank", "garden", "school", "weekend", "sister"].iter().all(|w| last.contains(w)), "{last}");
+}
+
+/// Tries out a name with a recording. Gives what was reported, without the end, and how long it took.
+fn tried(b: &Bench, name: &str) -> (Vec<(String, bool)>, Duration) {
+    let start = Instant::now();
+    b.voice.try_name(Some(name));
+    let mut out = Vec::new();
+    loop {
+        match b.next(ms(25_000)).expect("the try never ended").1 {
+            Event::NameHeard { text, ok: false } if text.is_empty() => return (out, start.elapsed()),
+            Event::NameHeard { text, ok } => out.push((text, ok)),
+            other => panic!("while trying: {other:?}"),
+        }
+    }
+}
+
+fn the_name_can_be_tried(dir: &Path) {
+    let still = |n: usize| vec![0u8; n * 32];
+    let speech = |s: &str| fs::read(made(dir, s)).unwrap()[44..].to_vec();
+    let file = dir.join("try.wav");
+    wrap(&file, &[still(1000), speech("Deep dive."), still(900), speech("I will be late for dinner tonight."), still(900), speech("Hey deep dive.")].concat());
+    // Waking is off and no helper is there.
+    let b = bench(dir, "try", |_, r| r.wake_wav = Some(file.clone()));
+    let (heard, took) = tried(&b, "Deep Dive");
+    println!("  {heard:?}, over after {:.1} s", took.as_secs_f64());
+    assert_eq!(heard.iter().map(|h| h.1).collect::<Vec<_>>(), [true, false, true]);
+    assert!(heard.iter().all(|h| !h.0.is_empty() && h.0.chars().count() <= 60) && (ms(19_500)..ms(23_000)).contains(&took));
+    assert_eq!(b.next(ms(500)), None, "it is over once");
+    // Stopped by hand, and by real listening, and by nobody when there is nothing to stop.
+    b.voice.try_name(None);
+    b.voice.try_name(Some("Deep Dive"));
+    std::thread::sleep(ms(300));
+    b.voice.try_name(None);
+    let over = Event::NameHeard { text: String::new(), ok: false };
+    assert_eq!(b.next(ms(500)).unwrap().1, over);
+    assert_eq!(b.next(ms(2500)), None);
+    b.voice.try_name(Some("Deep Dive"));
+    std::thread::sleep(ms(300));
+    b.voice.listen_to(&made(dir, "scroll down"));
+    assert_eq!(b.next(ms(500)).unwrap().1, over);
+    b.state(State::Listening);
+    std::thread::sleep(length(&made(dir, "scroll down")));
+    b.voice.listen(false);
+    assert_eq!(small(&b.heard().1), "scroll down");
+    // Another name takes over without an end in between; a crash is an end too.
+    b.voice.try_name(Some("Jarvis"));
+    std::thread::sleep(ms(200));
+    b.voice.try_name(Some("Deep Dive"));
+    assert!(matches!(b.next(ms(5000)).unwrap().1, Event::NameHeard { ok: true, .. }));
+    Process::open(b.voice.helper_pid()).kill();
+    let killed = Instant::now();
+    assert_eq!(b.next(ms(10_000)).unwrap().1, over);
+    println!("  {} ms after a crash it was over", killed.elapsed().as_millis());
+    assert!(b.problem().contains("stopped unexpectedly"));
+    b.state(State::Ready);
+    // Without a microphone it says so and is over.
+    let b = bench(dir, "try-closed", |_, _| {});
+    b.voice.try_name(Some("Deep Dive"));
+    assert!(b.problem().contains("microphone is switched off"));
+    assert_eq!(b.next(ms(500)).unwrap().1, over);
+}
+
+/// While the name is tried nothing is woken, and afterwards it wakes again.
+fn a_try_wakes_nothing(dir: &Path) {
+    let file = dir.join("try-wake.wav");
+    wrap(&file, &[vec![0u8; 64_000], fs::read(made(dir, "Deep dive.")).unwrap()[44..].to_vec(), vec![0; 32_000]].concat());
+    let b = bench(dir, "try-wake", |c, r| {
+        (c.wake, c.name) = (true, "Deep Dive".into());
+        r.wake_wav = Some(file.clone());
+    });
+    std::thread::sleep(ms(500)); // the watcher is at work
+    b.voice.try_name(Some("Deep Dive"));
+    assert!(matches!(b.next(ms(8000)).unwrap().1, Event::NameHeard { ok: true, .. }));
+    assert_eq!(b.next(ms(1500)), None);
+    b.voice.try_name(None);
+    assert!(matches!(b.next(ms(500)).unwrap().1, Event::NameHeard { ok: false, .. }));
+    let start = Instant::now();
+    assert_eq!(b.next(ms(8000)).expect("it no longer wakes").1, Event::Woken);
+    println!("  woken again {:.1} s after the try", start.elapsed().as_secs_f64());
+}
+
+/// A short name in several voices: how it is written, and that it counts once that has been taught.
+fn a_short_name_can_be_taught(dir: &Path) {
+    let mut sounds = vec![("windows", "", fs::read(made(dir, "Qwen.")).unwrap()[44..].to_vec()), ("windows", "hey ", fs::read(made(dir, "Hey Qwen.")).unwrap()[44..].to_vec())];
+    if deepdive_voice::has_kitten() {
+        let who = ["grace", "serena", "iris", "martha", "eleanor", "edith"];
+        let lines: Vec<_> = who.iter().flat_map(|w| [(*w, "Qwen.", 1.0), (*w, "Hey Qwen.", 1.0)]).collect();
+        let made = deepdive_voice::kitten_says(&lines).unwrap();
+        sounds.extend(lines.iter().zip(&made).map(|(l, s)| (l.0, if l.1.starts_with("Hey") { "hey " } else { "" }, slower(s))));
+    }
+    let mut heard = Vec::new();
+    for group in sounds.chunks(7) {
+        let file = dir.join("qwen.wav");
+        wrap(&file, &group.iter().fold(vec![0u8; 32_000], |all, s| [all, s.2.clone(), vec![0; 28_800]].concat()));
+        let b = bench(dir, "qwen", |_, r| r.wake_wav = Some(file.clone()));
+        let (texts, _) = tried(&b, "qwen");
+        println!("  {} said it, {} were heard:", group.iter().map(|g| format!("{}{}", g.1, g.0)).collect::<Vec<_>>().join(", "), texts.len());
+        texts.iter().for_each(|t| println!("    {:?} {}", t.0, if t.1 { "wakes" } else { "does not wake" }));
+        heard.extend(texts);
+    }
+    let Some(wrong) = heard.iter().find(|h| !h.1).map(|h| h.0.clone()) else { return println!("  every one was understood") };
+    // The person says "that was me" to one of them.
+    let file = dir.join("taught.wav");
+    let one = &sounds[heard.iter().position(|h| h.0 == wrong).unwrap()].2;
+    wrap(&file, &[vec![0u8; 32_000], one.clone(), vec![0; 48_000]].concat());
+    let b = bench(dir, "taught", |c, r| {
+        (c.wake, c.name, c.sounds) = (true, "qwen".into(), vec![wrong.clone()]);
+        r.wake_wav = Some(file.clone());
+    });
+    assert_eq!(b.next(ms(9000)).expect("it was not taught").1, Event::Woken);
+    println!("  with {wrong:?} taught it wakes");
+}
+
+/// The log tells what happened and how long it took, but neither passwords nor other people's words.
+fn the_log_keeps_secrets(dir: &Path) {
+    let file = dir.join("talk.wav");
+    wrap(&file, &[vec![0u8; 32_000], fs::read(made(dir, "The deep blue sea is cold.")).unwrap()[44..].to_vec(), vec![0; 32_000]].concat());
+    let b = bench(dir, "log", |c, r| {
+        (c.wake, r.log) = (true, true);
+        r.wake_wav = Some(file.clone());
+    }).named();
+    assert_eq!(b.next(length(&file) + ms(1500)), None);
+    assert_eq!(small(&b.say(&made(dir, "type hello world")).0), "type hello world");
+    drop(b);
+    let log: String = fs::read_dir(dir.join("logs")).unwrap().map(|f| fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    log.lines().for_each(|l| println!("  {l}"));
+    let low = log.to_lowercase();
+    for want in ["helper started", "speech model loaded", "waiting for the name", "not the name", "listening", "let go", "recorded", "so far", "heard, ", "type [", "helper ends"] {
+        assert!(low.contains(want), "{want}");
+    }
+    assert!(["hello", "world", "blue", "sea", "cold"].iter().all(|w| !low.contains(w)));
+}
+
 fn survives_a_crash(dir: &Path) {
     let b = bench(dir, "crash", |_, _| {}).named();
     let file = made(dir, "select save draft");
@@ -329,7 +713,7 @@ fn survives_a_crash(dir: &Path) {
     b.state(State::Ready);
     b.voice.listen(false); // the person lets go of a key that no longer does anything
     // The names were given only once, before the crash.
-    assert_eq!(b.say(&file).0, "select Save draft");
+    assert_eq!(small(&b.say(&file).0), "select Save draft");
     let second = b.voice.helper_pid();
     assert_ne!(first, second);
     // A crash while nothing is going on is nobody's business.
@@ -353,7 +737,7 @@ fn leaves_when_idle(dir: &Path) {
     assert_ne!(pid, 0, "it must not leave while someone is talking");
     let helper = Process::open(pid);
     b.voice.listen(false);
-    assert_eq!(b.heard().1, "scroll down");
+    assert_eq!(small(&b.heard().1), "scroll down");
     let start = Instant::now();
     // Moving between windows all the while must not keep it.
     while !helper.gone_within(ms(150)) {
@@ -364,7 +748,7 @@ fn leaves_when_idle(dir: &Path) {
     println!("  gone {} ms after the last use, with 1000 ms allowed", start.elapsed().as_millis());
     assert!(start.elapsed() > ms(700));
     assert!(b.next(ms(200)).is_none());
-    assert_eq!(b.say(&file).0, "scroll down");
+    assert_eq!(small(&b.say(&file).0), "scroll down");
 }
 
 fn dies_with_its_parent(_: &Path) {
@@ -590,7 +974,7 @@ fn never_hears_itself(dir: &Path) {
     b.voice.speak("This must not be said while the person is talking.", Tone::Plain);
     std::thread::sleep(length(&file));
     b.voice.listen(false);
-    assert_eq!(b.heard().1, "scroll down");
+    assert_eq!(small(&b.heard().1), "scroll down");
     // The device was told to be silent before the microphone opened, and got nothing afterwards.
     let log = fs::read_to_string(&b.log).unwrap();
     let last = log.lines().last().unwrap();
@@ -656,6 +1040,18 @@ fn main() {
         ("pressed_again_at_once", pressed_again_at_once),
         ("names_may_come_late", names_may_come_late),
         ("silence_is_not_a_request", silence_is_not_a_request),
+        ("hears_what_was_said_not_what_is_on_screen", hears_what_was_said_not_what_is_on_screen),
+        ("long_talk_is_heard_to_the_end", long_talk_is_heard_to_the_end),
+        ("wakes_at_its_name", wakes_at_its_name),
+        ("words_appear_while_talking", words_appear_while_talking),
+        ("letting_go_at_any_moment", letting_go_at_any_moment),
+        ("live_words_change_nothing", live_words_change_nothing),
+        ("silence_costs_nothing", silence_costs_nothing),
+        ("long_talk_stays_cheap", long_talk_stays_cheap),
+        ("the_name_can_be_tried", the_name_can_be_tried),
+        ("a_try_wakes_nothing", a_try_wakes_nothing),
+        ("a_short_name_can_be_taught", a_short_name_can_be_taught),
+        ("the_log_keeps_secrets", the_log_keeps_secrets),
         ("survives_a_crash", survives_a_crash),
         ("leaves_when_idle", leaves_when_idle),
         ("dies_with_its_parent", dies_with_its_parent),
@@ -675,6 +1071,10 @@ fn main() {
         println!("{name}");
         if std::panic::catch_unwind(|| test(&dir)).is_err() {
             failed.push(name);
+            // With VOICE_LOG set the helper tells what it did.
+            for f in fs::read_dir(dir.join("logs")).into_iter().flatten().flatten() {
+                println!("{}", fs::read_to_string(f.path()).unwrap_or_default());
+            }
         }
     }
     let _ = fs::remove_dir_all(&dir);

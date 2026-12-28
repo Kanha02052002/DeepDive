@@ -4,6 +4,7 @@
 //!     cargo run --release --example states -- stay      stays until Quit is chosen
 //!     cargo run --release --example states -- measure   also prints memory, processor time and frame times
 //!     cargo run --release --example states -- repeat    everything 14 times, with the memory after each
+//!     cargo run --release --example states -- rest      measures half a minute at rest; rest-still does so with movement off
 //!     cargo run --release --example states -- settings  opens the settings window for a few seconds (this takes the keyboard)
 //!
 //! It never takes the keyboard by itself and keeps its settings in a temporary folder.
@@ -11,7 +12,10 @@ use deepdive_types::{config::Config, *};
 use deepdive_ui::{Found, Past, Poster, Services, Ui, FRAMES, FRAME_US};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::FILETIME;
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::{ProcessStatus::*, Threading::*};
 
 struct Meter {
@@ -57,6 +61,43 @@ impl Meter {
 
 fn wait(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// This program's own island; another DeepDive may be running.
+fn island() -> HWND {
+    let mut h = HWND::default();
+    loop {
+        h = unsafe { FindWindowExW(None, h, w!("DeepDiveIsland"), None) }.expect("the island");
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == std::process::id() {
+            return h;
+        }
+    }
+}
+
+/// Tells the island that the screen was locked or switched off, as Windows does, and counts what it still draws.
+fn unseen() {
+    let count = |what: &str| {
+        wait(400);
+        let n = FRAMES.load(Relaxed);
+        wait(2000);
+        println!("{what:22} {} frames in 2 s", FRAMES.load(Relaxed) - n);
+    };
+    let power = |on: u32| {
+        let s = POWERBROADCAST_SETTING { DataLength: 4, Data: [on as u8], ..Default::default() };
+        unsafe { SendMessageW(island(), WM_POWERBROADCAST, WPARAM(PBT_POWERSETTINGCHANGE as usize), LPARAM(&s as *const _ as isize)) };
+    };
+    let session = |what: usize| unsafe { SendMessageW(island(), WM_WTSSESSION_CHANGE, WPARAM(what), LPARAM(0)) };
+    count("seen");
+    power(0);
+    count("the screen is off");
+    power(1);
+    count("on again");
+    session(7);
+    count("locked");
+    session(8);
+    count("unlocked");
 }
 
 fn play(p: &Poster, m: &mut Meter, long: bool) {
@@ -147,6 +188,10 @@ fn main() {
     let mut config = Config::default();
     // Not a key anyone has, so nothing the person presses is taken away while this runs.
     config.shortcut = "ctrl+alt+f24".into();
+    if how.starts_with("rest") {
+        config.look.place = "right".into(); // beside a DeepDive that is in use
+        config.look.motion = how == "rest";
+    }
     config.save().unwrap();
     let ui = Ui::new(&config, Arc::new(|c| println!("  asked for: {c:?}"))).services(Services {
         save_key: Box::new(|name, _| { println!("  a key for {name}"); Ok(()) }),
@@ -165,6 +210,13 @@ fn main() {
             m.lap("settings open");
             wait(2000);
             m.lap("settings at rest");
+        } else if how == "rest" || how == "rest-still" {
+            let mut m = Meter::new(true);
+            wait(3000);
+            m.lap("starting");
+            wait(30000);
+            m.lap(if how == "rest" { "at rest, moving" } else { "at rest, standing" });
+            if how == "rest" { unseen(); }
         } else if how == "repeat" {
             // Does anything pile up? Every state many times, with the memory at rest after each round.
             for i in 1..=14 {

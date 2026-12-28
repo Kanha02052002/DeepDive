@@ -8,7 +8,7 @@ fn main() {
     }
     let speaker = std::env::args().nth(1).unwrap_or_else(|| "moods".into());
     let (tx, rx) = channel();
-    let voice = deepdive_voice::Voice::new(&config::Voice { speaker, ..Default::default() }, move |e| drop(tx.send(e)));
+    let voice = deepdive_voice::Voice::new(&config::Voice { speaker, ..Default::default() }, false, 0, move |e| drop(tx.send(e)));
     let start = Instant::now();
     voice.sample();
     while let Ok(e) = rx.recv_timeout(Duration::from_secs(20)) {

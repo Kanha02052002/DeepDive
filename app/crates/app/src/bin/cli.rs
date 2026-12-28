@@ -115,7 +115,9 @@ fn run(args: &[String]) -> i32 {
         };
     }
     let (tx, rx) = channel();
-    let engine = Engine::start(Config::load().unwrap_or_else(|e| fail(format!("The settings file has a mistake: {e}"))), move |e| drop(tx.send(e)));
+    let config = Config::load().unwrap_or_else(|e| fail(format!("The settings file has a mistake: {e}")));
+    deepdive::diary::begin("the command line", &config);
+    let engine = Engine::start(config, move |e| drop(tx.send(e)));
     engine.send(command);
     let mut mine = None;
     let code = loop {

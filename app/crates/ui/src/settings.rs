@@ -9,7 +9,7 @@ use crate::paint::{Canvas, R};
 use crate::scene::*;
 use crate::shell::{pump, push, App, In};
 use crate::spring::Spring;
-use crate::stage::{draw_item, Extra, Touch, FIELD_PAD};
+use crate::stage::{lit, SWITCH, draw_item, Extra, Touch, FIELD_PAD};
 use crate::story::{shortcut_words, Act};
 use crate::text::{bitmap, Font, Text};
 use crate::theme::{Role, Theme};
@@ -20,7 +20,7 @@ use std::sync::{
     Mutex,
 };
 use std::time::Instant;
-use deepdive_types::config::{Config, Kind, Provider};
+use deepdive_types::config::{self, Config, Kind, Provider};
 use deepdive_types::{Command, Mode};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -76,21 +76,35 @@ pub enum Set {
     SaveKey,
     ForgetKey,
     Wake,
+    /// Starts trying out the name, or stops it.
+    TryName,
+    /// What was heard counts as the name from now on.
+    Count(String),
+    Uncount(String),
+    Send,
     TalkBack,
     Speaker(&'static str),
+    Language(u32),
     TryVoice,
     Rate(i32),
     Place(&'static str),
     Follow,
     Motion,
     Companion,
+    Mark(&'static str),
+    Hide,
     Start(Mode),
     Record,
     Days(i32),
     Api,
     Undo,
-    OpenLogs,
+    Detailed,
+    /// The folder of the detailed logs, or of the log of steps.
+    OpenLogs(bool),
 }
+
+/// A field grows to this many lines and scrolls after that.
+const MOST_LINES: u32 = 4;
 
 /// The text fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +113,6 @@ pub enum Slot {
     Model,
     Key,
     Name,
-    Language,
     Never,
     Ask,
     Only,
@@ -123,7 +136,10 @@ pub struct View {
     pub typed: String,
     pub test: Trial,
     /// Advice about the name to be called by.
-    pub advice: Option<&'static str>,
+    pub advice: Option<String>,
+    /// Trying out that name, and what was heard, in the order in which it came.
+    pub trying: Trying,
+    pub tries: Vec<Try>,
     /// Nothing while still looking.
     pub found: Option<Vec<Found>>,
     pub past: Vec<Past>,
@@ -134,10 +150,14 @@ pub struct View {
     pub problem: bool,
     /// The KittenTTS voices are on this computer.
     pub kitten: bool,
+    /// The languages that can be listened for: what Windows calls them, and what people do.
+    pub languages: Vec<(String, String)>,
     /// It can be called by its name.
     pub can_wake: bool,
     /// Which row shows its choices.
     pub open: &'static str,
+    /// Text fields that need more than one line for what is in them just now.
+    pub lines: Vec<(Slot, u32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -148,7 +168,85 @@ pub enum Trial {
     Done(Checked),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trying {
+    #[default]
+    No,
+    Now,
+    Over,
+}
+
+/// One thing that was heard while the name was tried out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Try {
+    pub text: String,
+    /// It would wake DeepDive.
+    pub ok: bool,
+    pub times: u32,
+}
+
 impl View {
+    /// Takes in one try of the name; an empty text ends the trying. Returns what to tell someone who cannot see it.
+    fn heard(&mut self, text: &str, ok: bool) -> Option<String> {
+        if self.trying != Trying::Now {
+            return None; // it was stopped in the meantime
+        }
+        let text = text.trim().trim_end_matches(['.', ',', '!', '?']);
+        if text.is_empty() {
+            self.trying = Trying::Over;
+            let (what, help, _) = self.try_words();
+            return Some(format!("{what}. {help}"));
+        }
+        let text = if text.chars().count() > 60 { text.chars().take(60).chain(['\u{2026}']).collect() } else { text.to_string() };
+        let i = self.tries.iter().position(|t| alike(&t.text, &text)).unwrap_or_else(|| {
+            self.tries.push(Try { text, ok, times: 0 });
+            self.tries.len() - 1
+        });
+        (self.tries[i].ok, self.tries[i].times) = (ok, self.tries[i].times + 1);
+        Some(self.verdict(&self.tries[i]))
+    }
+
+    fn wakes(&self, t: &Try) -> bool {
+        t.ok || self.counts(t)
+    }
+
+    /// The person said that this counts as the name too.
+    fn counts(&self, t: &Try) -> bool {
+        self.config.voice.sounds.iter().any(|s| alike(s, &t.text))
+    }
+
+    fn verdict(&self, t: &Try) -> String {
+        format!("Heard \u{201c}{}\u{201d}: {}", t.text, if self.wakes(t) { "wakes" } else { "would not wake" })
+    }
+
+    /// What the row for trying the name says: how it goes, what to do, and what its button does.
+    fn try_words(&self) -> (&'static str, String, &'static str) {
+        let all: u32 = self.tries.iter().map(|t| t.times).sum();
+        let ok: u32 = self.tries.iter().filter(|t| self.wakes(t)).map(|t| t.times).sum();
+        let count = format!("{ok} of {all} would wake it");
+        let on = self.config.voice.wake;
+        let use_it = if on { "" } else { ". Turn on \u{201c}Listen for its name\u{201d} above to use it" };
+        match self.trying {
+            Trying::No if on => ("Try it", "Say the name a few times and see what is heard".into(), "Try the name"),
+            Trying::No => ("Try it", "Say the name a few times and see what is heard. This also works while listening for it is off".into(), "Try the name"),
+            Trying::Now if all == 0 => ("Listening", "Say the name a few times. This ends by itself after about 20 seconds".into(), "Stop"),
+            Trying::Now => ("Listening", format!("Say the name a few times. {count}"), "Stop"),
+            Trying::Over if all == 0 => ("Nothing was heard", "Check that the microphone is on, then say the name a little louder".into(), "Try again"),
+            Trying::Over if ok == all && all < 3 => ("Works so far", format!("{count}. A few more tries make it sure"), "Try again"),
+            Trying::Over if ok == all || all > 3 && ok + 1 == all => ("Works well", format!("{count}{use_it}"), "Try again"),
+            Trying::Over => {
+                let can = self.config.voice.sounds.len() < MOST_SOUNDS && self.tries.iter().any(|t| !self.wakes(t) && sound(&t.text).is_ok());
+                let todo = if can { "Let what was misheard count too, or choose a longer name" } else { "A longer or rarer name works better" };
+                ("Often missed", format!("{count}. {todo}"), "Try again")
+            }
+        }
+    }
+
+    /// This no longer counts as the name, also where it was heard before.
+    fn uncount(&mut self, s: &str) {
+        self.tries.iter_mut().filter(|t| alike(&t.text, s)).for_each(|t| t.ok = false);
+    }
+
     /// The model whose page is on show.
     fn one(&self) -> Option<&Provider> {
         self.draft.as_ref().or_else(|| self.config.models.providers.get(self.editing.as_ref()?))
@@ -166,6 +264,85 @@ const SPEAKERS: &[(&str, &str, &str)] = &[
     ("edith", "Grandmotherly", "Edith"),
     ("windows", "Windows' own voice", ""),
 ];
+
+/// Said so often, or heard by mistake in any noise, that DeepDive would wake all the time.
+const COMMON: &[&str] = &[
+    "computer", "hello", "okay", "google", "alexa", "siri", "cortana", "windows", "music", "open", "please", "sorry", "really", "maybe", "the", "and", "you", "yes", "yeah",
+    "not", "now", "what", "when", "where", "who", "why", "how", "this", "that", "thank", "thanks", "hey", "well", "right", "good", "one", "two", "stop", "start", "for", "with",
+    "can", "bye", "all", "was", "are", "have", "just", "like", "know", "then", "there", "here", "very", "much", "is", "it", "a", "i", "to", "of", "in", "so", "oh", "ok", "no", "hi",
+];
+
+/// More ways to hear the name than this would make it wake at almost anything.
+const MOST_SOUNDS: usize = 8;
+
+fn letters(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn alike(a: &str, b: &str) -> bool {
+    letters(a) == letters(b)
+}
+
+/// How a mishearing of the name is remembered, or why it cannot count as the name.
+fn sound(heard: &str) -> Result<String, &'static str> {
+    let words: Vec<String> = heard.split_whitespace().map(letters).filter(|w| !w.is_empty()).collect();
+    let s = words.join(" ");
+    match letters(&s).chars().count() {
+        _ if !words.is_empty() && words.iter().all(|w| COMMON.contains(&w.as_str())) => Err("Said too often to count as the name"),
+        0..=2 => Err("Too short to count as the name"),
+        25.. => Err("Too long to count as the name"),
+        _ => Ok(s),
+    }
+}
+
+fn count(v: &mut config::Voice, heard: &str) {
+    if let Ok(s) = sound(heard) {
+        if v.sounds.len() < MOST_SOUNDS && !alike(&v.name, &s) && !v.sounds.iter().any(|o| alike(o, &s)) {
+            v.sounds.push(s);
+        }
+    }
+}
+
+/// What another name was mistaken for says nothing about this one.
+fn rename(v: &mut config::Voice, name: &str) {
+    if v.name != name {
+        v.name = name.into();
+        v.sounds.clear();
+    }
+}
+
+/// Longer names made from a short one: "Hey Quen" and "Quennie".
+fn longer(name: &str) -> Vec<String> {
+    let low: Vec<char> = name.trim().to_lowercase().chars().collect();
+    if low.is_empty() || !low.iter().all(|c| c.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let own: String = low[0].to_uppercase().chain(low[1..].iter().copied()).collect();
+    let vowel = |i: usize| "aeiouy".contains(low[i]) && !(i > 0 && low[i] == 'u' && low[i - 1] == 'q');
+    let (n, last) = (low.len(), low[low.len() - 1]);
+    let mut all = vec![format!("Hey {own}")];
+    if n > 1 && !vowel(n - 1) && !"chjqvwx".contains(last) && (0..n).any(vowel) {
+        let twice = vowel(n - 2) && (n < 3 || !vowel(n - 3));
+        all.push(format!("{own}{}ie", if twice { last.to_string() } else { String::new() }));
+    }
+    all
+}
+
+/// What is wrong with a name and what to do about it.
+fn advice(name: &str, wrong: impl Fn(&str) -> Option<&'static str>) -> Option<String> {
+    let what = wrong(name)?;
+    let l = letters(name);
+    if !name.is_ascii() || l.len() > 24 || COMMON.contains(&l.as_str()) {
+        return Some(what.into());
+    }
+    let mut other = longer(name);
+    other.retain(|n| wrong(n).is_none());
+    let such = match &other[..] {
+        [] => "of two or three syllables".to_string(),
+        all => format!("such as {}", all.iter().map(|n| format!("\u{201c}{n}\u{201d}")).collect::<Vec<_>>().join(" or ")),
+    };
+    Some(format!("Short names are easily misheard. Try it below; a longer name {such} works better"))
+}
 
 pub struct Laid {
     pub items: Vec<Item>,
@@ -259,6 +436,7 @@ struct Pen<'a> {
     w: f32,
     n: u32,
     fields: Vec<(Slot, R)>,
+    lines: &'a [(Slot, u32)],
     /// Where the card being written begins: among the items, and on the page.
     card: (usize, f32),
     rows: u32,
@@ -387,6 +565,10 @@ impl Pen<'_> {
         }
         self.y = if beside { top + full } else { y + tall } + v;
     }
+    /// What a screen reader calls the button that was just written, where its label alone would not do.
+    fn say(&mut self, s: String) {
+        self.b.items.last_mut().unwrap().say = s;
+    }
     fn toggle(&mut self, key: Key, on: bool, name: &str, help: &str, act: Set) {
         self.line();
         let v = self.b.px(12.0);
@@ -408,7 +590,8 @@ impl Pen<'_> {
         self.y += self.label("words", name, help, self.y, self.w);
         self.gap(8.0);
         let font = self.b.font(14.0, false);
-        let h = self.b.text.line(font) + self.b.px(14.0);
+        let lines = self.lines.iter().find(|l| l.0 == slot).map_or(1, |l| l.1);
+        let h = self.b.text.line(font) * lines as f32 + self.b.px(14.0);
         let at = R::new(self.x, self.y, self.w, h);
         self.b.put(("field", slot as u32), at, What::Field { hint: hint.into(), font, boxed: true }, None);
         self.fields.push((slot, at));
@@ -492,8 +675,9 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
     // The list stays put while the page scrolls, unless it would then leave no room or run out of reach itself.
     let pinned = list <= if narrow { h * 0.45 } else { h };
     let fixed = if pinned { b.items.len() } else { 0 };
-    let mut p = Pen { b, x, y: y + if narrow { b_px(scale, 12.0) } else { pad }, w: inner, n: 0, fields: Vec::new(), card: (0, 0.0), rows: 0 };
+    let mut p = Pen { b, x, y: y + if narrow { b_px(scale, 12.0) } else { pad }, w: inner, n: 0, fields: Vec::new(), lines: &v.lines, card: (0, 0.0), rows: 0 };
     let c = &v.config;
+    let mut least = 0.0;
     let title = match (v.one(), &v.draft) {
         (Some(q), Some(_)) => format!("Add {}", if q.kind == Kind::OpenAi { "OpenAI or similar" } else { kind_name(q.kind) }),
         (Some(q), None) => kind_name(q.kind).into(),
@@ -532,13 +716,24 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
             if v.can_wake {
                 p.toggle(("wake", 0), c.voice.wake, "Listen for its name", "Say the name, then what you want. The microphone stays on for this, but only this computer listens, and nothing is recorded or sent", Set::Wake);
                 p.field(Slot::Name, "Name", "Any name you like. Two or three syllables work best", "Deep Dive");
-                if let Some(a) = v.advice {
+                if let Some(a) = &v.advice {
                     p.note(a, Role::AccentText);
                 }
+                least = try_rows(v, &mut p);
                 p.end();
                 p.card("", "");
             }
-            p.field(Slot::Language, "Your language", "What DeepDive listens for when you speak to it", "en-US");
+            let open = v.open == "language";
+            let now = v.languages.iter().find(|l| l.0.eq_ignore_ascii_case(&c.voice.language)).map_or(c.voice.language.as_str(), |l| &l.1).to_string();
+            p.row("Language you speak", "DeepDive understands what you say to it in this language", one(Btn::new(("open", 6), now, Look::Value(open), Act::Set(Set::Open("language")))));
+            if open {
+                for (i, (code, name)) in v.languages.iter().enumerate() {
+                    p.choice(("language", i as u32), name, "", c.voice.language.eq_ignore_ascii_case(code), Set::Language(i as u32));
+                }
+                p.note("To add one: Windows Settings, Time & language, Language & region, and there Speech recognition", Role::Soft);
+                p.gap(10.0);
+            }
+            p.toggle(("send", 0), c.voice.send, "Send by itself", "Starts as soon as you stop talking. Off: words it is not sure of wait for you to check. Anything that deletes, sends or pays still asks first", Set::Send);
             p.end();
         }
         (Page::Apps, _) => {
@@ -556,6 +751,9 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
             p.card("", "");
             let place = |k, l, s| Btn::new(("place", k), l, Look::Pick(c.look.place == s), Act::Set(Set::Place(s)));
             p.row("Place on the top edge", "", End::Buttons(vec![place(0, "Left", "left"), place(1, "Centre", "centre"), place(2, "Right", "right")]));
+            let mark = |k, l, s| Btn::new(("mark", k), l, Look::Pick(c.look.mark == s), Act::Set(Set::Mark(s)));
+            p.row("Mark", "How DeepDive draws itself", End::Buttons(vec![mark(0, "Dots", "dots"), mark(1, "Brackets", "brackets"), mark(2, "Scope", "scope")]));
+            p.toggle(("hide", 0), c.look.hide, "Hide when idle", "Nothing is on screen until you call it with the shortcut or its name", Set::Hide);
             p.toggle(("follow", 0), c.look.follow_screen, "Move to the screen I am working on", "", Set::Follow);
             p.toggle(("companion", 0), c.look.companion, "Show the pointer that points at things", "", Set::Companion);
             p.toggle(("motion", 0), c.look.motion, "Animate changes", "Also off while Windows' own animations are off", Set::Motion);
@@ -592,8 +790,12 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
             p.card("", "");
             p.row("Undo", "Takes back the last action, where that is possible", one(plain(("undo last", 0), "Undo the last action", Set::Undo)));
             let days = if c.keep_logs_days == 1 { "1 day".into() } else { format!("{} days", c.keep_logs_days) };
-            p.row("Keep logs for", "Logs never hold what you typed, window titles or keys", End::Step("days", days, Set::Days(-1), Set::Days(1)));
-            p.row("Log files", "", one(plain(("logs", 0), "Open the log folder", Set::OpenLogs)));
+            p.row("Keep logs for", "Older ones are deleted", End::Step("days", days, Set::Days(-1), Set::Days(1)));
+            p.toggle(("detailed", 0), c.detailed_logs, "Detailed logs", "Writes down what you said or asked and what each part did, to find out later why something went wrong. It stays on this computer. What it is told to type, passwords and keys are left out", Set::Detailed);
+            p.row("Log of steps", "What DeepDive did. It never holds what you typed, window titles or keys", one(plain(("logs", 0), "Open its folder", Set::OpenLogs(false))));
+            p.say("Open the folder with the log of steps".into());
+            p.row("Detailed log files", "One for each day. They hold what you said or asked", one(plain(("logs", 1), "Open their folder", Set::OpenLogs(true))));
+            p.say("Open the folder with the detailed logs".into());
             p.end();
             p.card("Latest requests", if v.past.is_empty() { "Nothing yet" } else { "" });
             for h in &v.past {
@@ -604,11 +806,57 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
             }
         }
     }
-    Laid { height: (p.y + pad).max(list), items: p.b.items, fields: p.fields, fixed, top: if pinned { y } else { 0.0 }, logo }
+    Laid { height: (p.y + pad).max(list).max(least), items: p.b.items, fields: p.fields, fixed, top: if pinned { y } else { 0.0 }, logo }
 }
 
 fn b_px(scale: f32, n: f32) -> f32 {
     (n * scale).round()
+}
+
+/// So much room is kept below the button that tries the name, so that what comes in moves nothing on show.
+const TRIES: f32 = 320.0;
+
+/// Trying out the name: a button, what was heard, and what counts as the name besides. Returns how tall the page has to be.
+fn try_rows(v: &View, p: &mut Pen) -> f32 {
+    let (what, help, button) = v.try_words();
+    p.row(what, &help, one(plain(("try name", 0), button, Set::TryName)));
+    match v.trying {
+        Trying::No => {}
+        Trying::Now => p.say("Stop trying the name".into()),
+        Trying::Over => p.say("Try the name again".into()),
+    }
+    let least = if v.trying == Trying::No { 0.0 } else { p.y + p.b.px(TRIES) };
+    for (i, t) in v.tries.iter().enumerate() {
+        let why = match sound(&t.text) {
+            _ if v.counts(t) => "Counts as the name now",
+            _ if t.ok => "",
+            Err(why) => why,
+            _ if v.config.voice.sounds.len() >= MOST_SOUNDS => "No more than 8 can count. Remove one below first",
+            _ => "",
+        };
+        let often = if t.times > 1 { format!("{} times", t.times) } else { String::new() };
+        let help = [often.as_str(), why].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ");
+        if v.wakes(t) || !why.is_empty() {
+            p.row(&v.verdict(t), &help, End::Nothing);
+        } else {
+            p.row(&v.verdict(t), &help, one(plain(("count", i as u32), "Count this too", Set::Count(t.text.clone()))));
+            p.say(format!("Count {} too", t.text));
+        }
+    }
+    let sounds = &v.config.voice.sounds;
+    if !sounds.is_empty() {
+        let (from, room) = (p.b.items.len(), p.w - p.b.button_size("  \u{d7}", Look::Plain).0 - p.b.px(2.0));
+        let font = p.b.font(15.0, false);
+        let label = |p: &Pen, s: &str| format!("{}  \u{d7}", p.b.text.cut(s, font, room));
+        let all = sounds.iter().enumerate().map(|(i, s)| plain(("uncount", i as u32), &label(p, s), Set::Uncount(s.clone()))).collect();
+        p.row("Also counts as the name", "Heard when you tried it. Press one to remove it", End::Buttons(all));
+        for i in &mut p.b.items[from..] {
+            if let Some(Act::Set(Set::Uncount(s))) = &i.act {
+                i.say = format!("Remove {s}");
+            }
+        }
+    }
+    least
 }
 
 fn models_page(v: &View, p: &mut Pen) {
@@ -835,9 +1083,8 @@ fn offers(v: &View, q: &Provider, p: &mut Pen) {
 /// Draws the part of the page that lies in the canvas. `hints` also writes the hints inside empty fields, which the real
 /// fields otherwise do themselves.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, text: &Text, scale: f32, hints: bool, logo: &Logo) {
-    let bars = [Spring::new(0.0); 9];
-    let extra = Extra { bars: &bars, port: None, scale };
+pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, text: &Text, scale: f32, hints: bool, logo: &Logo, knobs: &[(Key, Spring)]) {
+    let extra = |i: &Item| Extra { mark: None, said: (0.0, 0.0), scale, lit: knobs.iter().find(|k| k.0 == i.key).map_or_else(|| lit(&i.what), |k| k.1.at) };
     let oy = c.oy;
     c.oy = oy - scroll;
     for item in &l.items[l.fixed..] {
@@ -847,9 +1094,9 @@ pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, 
         match &item.what {
             What::Field { font, boxed, .. } if !hints => {
                 let empty = Item { what: What::Field { hint: String::new(), font: *font, boxed: *boxed }, ..item.clone() };
-                draw_item(c, &empty, item.at, 1.0, touch, theme, text, &extra);
+                draw_item(c, &empty, item.at, 1.0, touch, theme, text, &extra(item));
             }
-            _ => draw_item(c, item, item.at, 1.0, touch, theme, text, &extra),
+            _ => draw_item(c, item, item.at, 1.0, touch, theme, text, &extra(item)),
         }
     }
     c.oy = oy;
@@ -857,7 +1104,7 @@ pub fn draw(l: &Laid, c: &mut Canvas, scroll: f32, touch: Touch, theme: &Theme, 
         c.round(R::new(0.0, 0.0, 1e5, l.top), 0.0, back(theme), 1.0);
     }
     for item in &l.items[..l.fixed] {
-        draw_item(c, item, item.at, 1.0, touch, theme, text, &extra);
+        draw_item(c, item, item.at, 1.0, touch, theme, text, &extra(item));
     }
     if let Some(at) = l.logo {
         let up = if l.fixed > 0 { 0.0 } else { scroll };
@@ -876,6 +1123,8 @@ pub enum Msg {
     Paint,
     /// Time to move the logo on.
     Tick,
+    /// The voice should have ended the trying of a name long ago.
+    Late,
     Size,
     Dpi(R),
     Move(f32, f32),
@@ -902,6 +1151,8 @@ pub struct Settings {
     /// What was pressed; the list below it can change before the button is let go.
     down: Option<Option<Act>>,
     down_at: (f32, f32),
+    /// Switches and choices on their way from off to on or back.
+    knobs: Vec<(Key, Spring)>,
     /// Changes with every page and every request, so that a late answer is not taken for this one.
     turn: u64,
     /// The same for the test that is running.
@@ -915,6 +1166,8 @@ pub struct Settings {
 }
 
 const STRIP: i32 = 96;
+/// The timer that ends the trying of a name when no word comes from the voice.
+const LATE: usize = 2;
 
 pub fn register() {
     unsafe {
@@ -938,6 +1191,7 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
         WM_CTLCOLOREDIT => return edit::colours(wp),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => Msg::Paint,
+        WM_TIMER if wp.0 == LATE => Msg::Late,
         WM_TIMER => Msg::Tick,
         WM_SIZE => Msg::Size,
         WM_DPICHANGED => {
@@ -996,11 +1250,11 @@ impl Settings {
             CreateWindowExW(WS_EX_APPWINDOW, w!("DeepDiveSettings"), w!("DeepDive settings"), style, x as i32, y as i32, w as i32, h as i32, None, None, instance(), None)?
         };
         let view = View {
-            page: Page::Models, config: Config::load().unwrap_or_else(|_| a.config.clone()), editing: None, adding: false, draft: None, offers: None, typed: String::new(), test: Trial::None, advice: None, found: None, past: Vec::new(), has_key: false,
-            recording: false, taken: a.story.shortcut_taken, status: String::new(), problem: false, kitten: (a.services.has_kitten)(()), can_wake: a.services.can_wake, open: "",
+            page: Page::Models, config: Config::load().unwrap_or_else(|_| a.config.clone()), editing: None, adding: false, draft: None, offers: None, typed: String::new(), test: Trial::None, advice: None, trying: Trying::No, tries: Vec::new(), found: None, past: Vec::new(), has_key: false,
+            recording: false, taken: a.story.shortcut_taken, status: String::new(), problem: false, kitten: (a.services.has_kitten)(()), can_wake: a.services.can_wake, languages: (a.services.languages)(()), open: "", lines: Vec::new(),
         };
         let laid = Laid { items: Vec::new(), fields: Vec::new(), height: 0.0, fixed: 0, top: 0.0, logo: None };
-        let mut s = Self { hwnd, view, laid, scroll: 0.0, fields: Vec::new(), touch: Touch::default(), scale: k, closed: false, down: None, down_at: (0.0, 0.0), turn: 0, trial: 0, logo: Logo::still(), ticked: None, over_logo: false, icons: Default::default(), strip: None };
+        let mut s = Self { hwnd, view, laid, scroll: 0.0, fields: Vec::new(), touch: Touch::default(), scale: k, closed: false, down: None, down_at: (0.0, 0.0), knobs: Vec::new(), turn: 0, trial: 0, logo: Logo::still(), ticked: None, over_logo: false, icons: Default::default(), strip: None };
         s.title(&a.prefs.theme);
         s.icons = [16.0, 32.0].map(|n| {
             let n = (n * k).round() as i32;
@@ -1051,8 +1305,20 @@ impl Settings {
     fn tick(&mut self) {
         let Some(was) = self.ticked else { return };
         let now = Instant::now();
-        self.logo.tick((now - was).as_secs_f32().min(0.05));
-        self.ticked = self.logo.moving().then_some(now);
+        let dt = (now - was).as_secs_f32().min(0.05);
+        self.logo.tick(dt);
+        for (key, k) in self.knobs.iter_mut().filter(|k| !k.1.still()) {
+            k.step(dt, SWITCH);
+            if let Some(n) = self.laid.items.iter().position(|i| i.key == *key) {
+                let r = self.laid.items[n].at;
+                let y = if n < self.laid.fixed { r.y } else { r.y - self.scroll };
+                let r = RECT { left: r.x as i32 - 1, top: y as i32 - 1, right: r.right() as i32 + 2, bottom: (y + r.h) as i32 + 2 };
+                unsafe {
+                    let _ = InvalidateRect(self.hwnd, Some(&r), false);
+                }
+            }
+        }
+        self.ticked = (self.logo.moving() || self.knobs.iter().any(|k| !k.1.still())).then_some(now);
         unsafe {
             if self.ticked.is_none() {
                 let _ = KillTimer(self.hwnd, 1);
@@ -1216,7 +1482,7 @@ impl Settings {
             for (slot, _) in self.laid.fields.clone() {
                 let what = self.laid.items.iter().find(|i| i.key == ("field", slot as u32)).map(|i| &i.what);
                 let Some(What::Field { hint, .. }) = what else { continue };
-                if let Ok(h) = edit::make(self.hwnd, hint, slot_name(slot), slot == Slot::Key) {
+                if let Ok(h) = edit::make(self.hwnd, hint, slot_name(slot), if slot == Slot::Key { edit::Kind::Secret } else { edit::Kind::Whole }) {
                     edit::set(h, &self.stored(slot));
                     self.fields.push((slot, h));
                 }
@@ -1226,23 +1492,54 @@ impl Settings {
             edit::set_font(*h, self.font(a));
         }
         self.place(a);
+        self.grow(a);
+        self.fields.iter().for_each(|(_, h)| edit::from_start(*h));
+        self.aim_knobs(a.config.look.motion && a.prefs.motion);
         self.tell();
         self.redraw();
     }
 
+    /// Makes every field as tall as its text, so that a long name is never cut off. Windows breaks the lines, so it is asked.
+    fn grow(&mut self, a: &App) {
+        let lines: Vec<_> = self.fields.iter().map(|(s, h)| (*s, edit::lines(*h).min(MOST_LINES))).filter(|l| l.1 > 1).collect();
+        if lines != self.view.lines {
+            self.view.lines = lines;
+            self.laid = layout(&self.view, self.size(), self.scale, a.prefs.zoom, &a.text);
+            self.scroll = self.scroll.clamp(0.0, self.most());
+            self.place(a);
+        }
+        self.fields.iter().filter(|(_, h)| edit::lines(*h) <= MOST_LINES).for_each(|(_, h)| edit::to_top(*h));
+    }
+
+    /// Sends every switch towards where it belongs. One that has only just come into view is there already.
+    fn aim_knobs(&mut self, motion: bool) {
+        let old = std::mem::take(&mut self.knobs);
+        for i in self.laid.items.iter().filter(|i| matches!(&i.what, What::Button { look: Look::Switch(_) | Look::Toggle(_) | Look::Pick(_) | Look::Nav(..), .. })) {
+            let to = lit(&i.what);
+            let mut k = old.iter().find(|k| k.0 == i.key && motion).map_or(Spring::new(to), |k| k.1);
+            k.to = to;
+            self.knobs.push((i.key, k));
+        }
+        if self.ticked.is_none() && self.knobs.iter().any(|k| !k.1.still()) {
+            self.play();
+        }
+    }
+
     fn font(&self, a: &App) -> Font {
-        Font { px: (14.0 * self.scale * a.prefs.zoom).round() as i32, bold: false }
+        Font { px: (14.0 * self.scale * a.prefs.zoom).round() as i32, ..Default::default() }
     }
 
     fn place(&self, a: &App) {
         let line = a.text.line(self.font(a));
         for ((_, h), (_, r)) in self.fields.iter().zip(&self.laid.fields) {
             let pad = (FIELD_PAD * self.scale).round();
-            let y = r.y - self.scroll + ((r.h - line) / 2.0).round();
+
+            let tall = ((r.h - 8.0 * self.scale) / line).floor().max(1.0) * line;
+            let y = r.y - self.scroll + ((r.h - tall) / 2.0).round();
             // Under the fixed part at the top of a narrow window it is not shown at all.
             let show = if y >= self.laid.top { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
             unsafe {
-                let _ = SetWindowPos(*h, None, (r.x + pad) as i32, y as i32, (r.w - 2.0 * pad) as i32, line as i32, SWP_NOZORDER | SWP_NOACTIVATE | show);
+                let _ = SetWindowPos(*h, None, (r.x + pad) as i32, y as i32, (r.w - 2.0 * pad) as i32, tall as i32, SWP_NOZORDER | SWP_NOACTIVATE | show);
             }
         }
     }
@@ -1274,7 +1571,6 @@ impl Settings {
             Slot::Model => q.map(|q| q.model.clone()).unwrap_or_default(),
             Slot::Key => String::new(),
             Slot::Name => c.voice.name.clone(),
-            Slot::Language => c.voice.language.clone(),
             Slot::Never => c.apps.block.join(", "),
             Slot::Ask => c.apps.ask.join(", "),
             Slot::Only => c.apps.only.join(", "),
@@ -1284,8 +1580,56 @@ impl Settings {
     }
 
     fn change(&mut self, a: &mut App, f: impl FnOnce(&mut Config)) {
+        let was = a.config.voice.clone();
         let r = a.change(f);
+        if a.config.voice != was {
+            self.stop_trying(a); // the voice begins anew with other settings
+        }
         self.result(a, r, "");
+    }
+
+    fn advise(&mut self, a: &App, name: &str) {
+        self.view.advice = advice(name, |n| (a.services.name_advice)(n));
+    }
+
+    fn try_name(&mut self, a: &mut App) {
+        (self.view.trying, self.view.tries) = (Trying::Now, Vec::new());
+        a.send(Command::TryName { name: Some(a.config.voice.name.clone()) });
+        unsafe { SetTimer(self.hwnd, LATE, 40_000, None) };
+        access::tell(self.hwnd, "Listening. Say the name a few times", false);
+        self.again(a);
+        // Shows the room where the answers will come, as far as the button stays in sight.
+        if let Some(at) = self.laid.items.iter().find(|i| i.key == ("try name", 0)).map(|i| i.at) {
+            let to = (at.bottom() + TRIES * self.scale - self.size().1).min(at.y - self.laid.top - 40.0 * self.scale);
+            self.roll((to - self.scroll).max(0.0), a);
+        }
+    }
+
+    fn stop_trying(&mut self, a: &App) {
+        if self.view.trying == Trying::Now {
+            self.view.trying = Trying::Over;
+            a.send(Command::TryName { name: None });
+            unsafe {
+                let _ = KillTimer(self.hwnd, LATE);
+            }
+        }
+    }
+
+    fn forget_tries(&mut self, a: &App) {
+        self.stop_trying(a);
+        (self.view.trying, self.view.tries) = (Trying::No, Vec::new());
+    }
+
+    /// The voice heard something while the name is tried out.
+    pub fn heard(&mut self, text: &str, ok: bool, a: &mut App) {
+        let Some(say) = self.view.heard(text, ok) else { return };
+        if self.view.trying != Trying::Now {
+            unsafe {
+                let _ = KillTimer(self.hwnd, LATE);
+            }
+        }
+        access::tell(self.hwnd, &say, false);
+        self.again(a);
     }
 
     fn result(&mut self, a: &mut App, r: Result<(), String>, good: &str) {
@@ -1329,10 +1673,13 @@ impl Settings {
             Slot::Model => self.alter(a, |q| q.model = s),
             Slot::Key => {}
             Slot::Name => {
-                self.view.advice = (a.services.name_advice)(&s);
-                self.change(a, |c| c.voice.name = if s.is_empty() { "Deep Dive".into() } else { s });
+                let name = if s.is_empty() { "Deep Dive".into() } else { s };
+                if name != self.view.config.voice.name {
+                    self.forget_tries(a);
+                }
+                self.advise(a, &name);
+                self.change(a, |c| rename(&mut c.voice, &name));
             }
-            Slot::Language => self.change(a, |c| c.voice.language = if s.is_empty() { "en-US".into() } else { s }),
             Slot::Never => self.change(a, |c| c.apps.block = list()),
             Slot::Ask => self.change(a, |c| c.apps.ask = list()),
             Slot::Only => self.change(a, |c| c.apps.only = list()),
@@ -1435,8 +1782,9 @@ impl Settings {
         match s {
             Set::Page(p) => {
                 self.leave_model(a);
+                self.forget_tries(a);
                 (self.view.page, self.scroll, self.view.recording) = (p, 0.0, false);
-                self.view.advice = if a.config.voice.wake { (services.name_advice)(&a.config.voice.name) } else { None };
+                self.advise(a, &a.config.voice.name.clone());
                 self.view.open = "";
                 if p == Page::History {
                     self.view.past = (services.history)(30);
@@ -1534,22 +1882,47 @@ impl Settings {
                 self.fresh_fields();
                 self.result(a, r, "The key is deleted");
             }
-            Set::Wake => {
-                self.change(a, |c| c.voice.wake = !c.voice.wake);
-                self.view.advice = if a.config.voice.wake { (services.name_advice)(&a.config.voice.name) } else { None };
+            Set::Wake => self.change(a, |c| c.voice.wake = !c.voice.wake),
+            Set::TryName if self.view.trying == Trying::Now => {
+                self.stop_trying(a);
+                let (what, help, _) = self.view.try_words();
+                access::tell(self.hwnd, &format!("{what}. {help}"), false);
                 self.again(a);
             }
+            Set::TryName => self.try_name(a),
+            Set::Count(s) => {
+                self.keep_place();
+                self.change(a, |c| count(&mut c.voice, &s));
+            }
+            Set::Uncount(s) => {
+                self.keep_place();
+                self.view.uncount(&s);
+                self.change(a, |c| c.voice.sounds.retain(|o| *o != s));
+            }
+            Set::Send => self.change(a, |c| c.voice.send = !c.voice.send),
             Set::TalkBack => self.change(a, |c| c.voice.talk_back = !c.voice.talk_back),
+            Set::Language(i) => {
+                if let Some((code, _)) = self.view.languages.get(i as usize).cloned() {
+                    self.view.open = "";
+                    self.change(a, |c| c.voice.language = code);
+                }
+            }
             Set::Speaker(s) => {
                 self.change(a, |c| c.voice.speaker = s.into());
                 (a.send)(Command::TryVoice);
             }
-            Set::TryVoice => (a.send)(Command::TryVoice),
+            Set::TryVoice => {
+                self.stop_trying(a); // or it would listen to itself
+                self.again(a);
+                a.send(Command::TryVoice);
+            }
             Set::Rate(n) => self.change(a, |c| c.voice.rate = (c.voice.rate + n).clamp(-10, 10)),
             Set::Place(p) => self.change(a, |c| c.look.place = p.into()),
             Set::Follow => self.change(a, |c| c.look.follow_screen = !c.look.follow_screen),
             Set::Motion => self.change(a, |c| c.look.motion = !c.look.motion),
             Set::Companion => self.change(a, |c| c.look.companion = !c.look.companion),
+            Set::Mark(m) => self.change(a, |c| c.look.mark = m.into()),
+            Set::Hide => self.change(a, |c| c.look.hide = !c.look.hide),
             Set::Start(m) => self.change(a, |c| c.mode = m),
             Set::Record => {
                 self.view.recording = true;
@@ -1564,12 +1937,20 @@ impl Settings {
                 a.send(Command::Undo { count: 1 });
                 self.result(a, Ok(()), "Asked for. The island shows what came of it");
             }
-            Set::OpenLogs => {
-                let dir = deepdive_types::config::home().join("logs");
+            Set::Detailed => self.change(a, |c| c.detailed_logs = !c.detailed_logs),
+            Set::OpenLogs(detailed) => {
+                let dir = if detailed { deepdive_types::trace::folder() } else { config::home().join("runs") };
                 let _ = std::fs::create_dir_all(&dir);
                 let dir = wide(&dir.to_string_lossy());
                 unsafe { ShellExecuteW(self.hwnd, w!("open"), PCWSTR(dir.as_ptr()), None, None, SW_SHOWNORMAL) };
             }
+        }
+    }
+
+    /// The button that was pressed goes away, so the keyboard moves to one nearby that stays.
+    fn keep_place(&mut self) {
+        if self.touch.focus.is_some() {
+            self.touch.focus = Some(("try name", 0));
         }
     }
 
@@ -1594,6 +1975,10 @@ impl Settings {
         match m {
             Msg::Paint => self.paint(a),
             Msg::Tick => self.tick(),
+            Msg::Late => {
+                self.stop_trying(a);
+                self.again(a);
+            }
             Msg::Size => self.again(a),
             Msg::Dpi(r) => {
                 unsafe {
@@ -1643,9 +2028,17 @@ impl Settings {
                 }
             }
             Msg::Typed(h) => {
-                let Some(&(_, h)) = self.fields.iter().find(|f| f.0 == Slot::Model && f.1 .0 as isize == h) else { return };
+                let Some(&(slot, h)) = self.fields.iter().find(|f| f.1 .0 as isize == h) else { return };
+                let had = self.view.lines.iter().find(|l| l.0 == slot).map_or(1, |l| l.1);
+                let grown = edit::lines(h).min(MOST_LINES) != had;
                 let t = edit::text(h);
-                if t != self.view.typed {
+                if slot != Slot::Model {
+                    if grown {
+                        self.again(a);
+                    }
+                    return;
+                }
+                if grown || t != self.view.typed {
                     (self.view.typed, self.view.test, self.trial) = (t, Trial::None, 0);
                     self.again(a);
                 }
@@ -1656,6 +2049,7 @@ impl Settings {
                 let typing = unsafe { GetFocus() }.0 as isize;
                 self.keep(typing, a);
                 self.leave_model(a);
+                self.stop_trying(a);
                 self.closed = true;
             }
         }
@@ -1723,7 +2117,7 @@ impl Settings {
                     let px = std::slice::from_raw_parts_mut(bits, (w * STRIP * 4) as usize);
                     if let Some(mut c) = Canvas::new(px, w as u32, STRIP as u32, 0.0, -(y as f32)) {
                         c.clear(Some(back(&a.prefs.theme)));
-                        draw(&self.laid, &mut c, self.scroll, self.touch, &a.prefs.theme, &a.text, self.scale, false, &self.logo);
+                        draw(&self.laid, &mut c, self.scroll, self.touch, &a.prefs.theme, &a.text, self.scale, false, &self.logo, &self.knobs);
                     }
                     let _ = BitBlt(dc, 0, y, w, STRIP.min(ps.rcPaint.bottom - y), mem, 0, 0, SRCCOPY);
                     y += STRIP;
@@ -1792,7 +2186,6 @@ fn slot_name(s: Slot) -> &'static str {
         Slot::Model => "Model",
         Slot::Key => "Key",
         Slot::Name => "Name",
-        Slot::Language => "Your language",
         Slot::Never => "Never touch these",
         Slot::Ask => "Always ask before doing anything in these",
         Slot::Only => "Work only in these",
@@ -1824,8 +2217,8 @@ pub fn examples() -> Vec<(&'static str, View)> {
         offer("moonshotai/kimi-k3.2-flash", true), offer("perplexity/pplx-decider-flash-v1.3:free", false), offer("recursive/flint-v1.1:free", true), offer("z-ai/glm-5.3:free", true),
     ];
     let make = |page, editing: Option<&str>| View {
-        page, config: c.clone(), editing: editing.map(|s| s.into()), adding: false, draft: None, offers: Some(Ok(offers.clone())), typed: String::new(), test: Trial::None, advice: None, found: Some(found.clone()), past: past.clone(), has_key: true, recording: false, taken: false,
-        status: String::new(), problem: false, can_wake: false, kitten: true, open: "",
+        page, config: c.clone(), editing: editing.map(|s| s.into()), adding: false, draft: None, offers: Some(Ok(offers.clone())), typed: String::new(), test: Trial::None, advice: None, trying: Trying::No, tries: Vec::new(), found: Some(found.clone()), past: past.clone(), has_key: true, recording: false, taken: false,
+        status: String::new(), problem: false, can_wake: true, languages: vec![("en-US".into(), "English (United States)".into()), ("de-DE".into(), "German (Germany)".into())], kitten: true, open: "", lines: Vec::new(),
     };
     let mut all: Vec<_> = PAGES.iter().map(|(p, n, _)| (*n, make(*p, None))).collect();
     let mut v = make(Page::Models, None);
@@ -1849,12 +2242,35 @@ pub fn examples() -> Vec<(&'static str, View)> {
     v.typed = "perplexity/pplx-decider-flash-v1.3:free".into();
     v.draft.as_mut().unwrap().model = v.typed.clone();
     v.test = Trial::Done(Checked { writes: Err("This model picks from options but cannot write text".into()), picks: Ok(840) });
+    v.lines = vec![(Slot::Model, 2)];
     all.push(("Adding, failed", v.clone()));
     v.test = Trial::Running;
     all.push(("Adding, testing", v));
     let mut v = make(Page::Voice, None);
-    (v.config.voice.wake, v.config.voice.name, v.advice) = (true, "Al".into(), Some("Short names are often misheard. Two or three syllables work best"));
+    let name = |v: &mut View, on, name: &str| {
+        (v.config.voice.wake, v.config.voice.name) = (on, name.into());
+        v.advice = advice(name, |n| (n.len() < 5).then_some("Short names are often misheard"));
+    };
+    name(&mut v, true, "Al");
     all.push(("Voice, name", v));
+    let heard = |text: &str, ok, times| Try { text: text.into(), ok, times };
+    let mut v = make(Page::Voice, None);
+    name(&mut v, false, "qwen");
+    v.trying = Trying::Now;
+    all.push(("Voice, listening", v.clone()));
+    v.tries = vec![heard("qwen", true, 3), heard("Quinn", false, 1), heard("when", false, 2)];
+    all.push(("Voice, trying", v.clone()));
+    v.trying = Trying::Over;
+    all.push(("Voice, tried", v.clone()));
+    v.tries[2] = heard("Gwen", false, 1);
+    v.config.voice.sounds = vec!["quinn".into(), "gwen".into()];
+    all.push(("Voice, counted", v.clone()));
+    v.tries.push(heard("and then they went on talking about something else for a while\u{2026}", false, 1));
+    v.tries.push(heard("Quentin", false, 1));
+    v.config.voice.sounds = ["quinn", "gwen", "queen", "wren", "kwen", "quan", "mmmmmmmmmmmmmmmmmmmmmmmm", "went in"].map(String::from).to_vec();
+    all.push(("Voice, many", v.clone()));
+    (v.tries, v.config.voice.sounds) = (vec![], vec![]);
+    all.push(("Voice, nothing heard", v));
     all
 }
 
@@ -1915,5 +2331,109 @@ mod tests {
             }
             text.forget_fonts();
         }
+    }
+    fn on_voice() -> View {
+        examples().into_iter().find(|e| e.0 == "Voice, listening").unwrap().1
+    }
+
+    #[test]
+    fn trying_a_name() {
+        let mut v = on_voice();
+        assert_eq!((v.try_words().0, v.try_words().2), ("Listening", "Stop"));
+        assert_eq!(v.heard("Qwen.", true).unwrap(), "Heard \u{201c}Qwen\u{201d}: wakes");
+        assert_eq!(v.heard(" Quinn ", false).unwrap(), "Heard \u{201c}Quinn\u{201d}: would not wake");
+        v.heard("qwen", true);
+        v.heard("Qwen!", true);
+        assert_eq!(v.tries, [Try { text: "Qwen".into(), ok: true, times: 3 }, Try { text: "Quinn".into(), ok: false, times: 1 }], "the same thing twice is one line");
+        assert!(v.try_words().1.ends_with("3 of 4 would wake it"));
+        // It ends by itself.
+        assert!(v.heard("", false).unwrap().starts_with("Works well. 3 of 4"));
+        assert_eq!((v.trying, v.try_words().2), (Trying::Over, "Try again"));
+        assert_eq!(v.heard("qwen", true), None, "what comes after the end is not counted");
+        assert_eq!(v.tries[0].times, 3);
+        // It says that the name is not in use yet, and nothing about it once it is.
+        assert!(v.try_words().1.contains("Turn on"));
+        v.config.voice.wake = true;
+        assert!(!v.try_words().1.contains("Turn on"));
+    }
+
+    #[test]
+    fn how_the_trying_went() {
+        let after = |tries: &[(&str, bool)]| {
+            let mut v = on_voice();
+            tries.iter().for_each(|t| drop(v.heard(t.0, t.1)));
+            v.heard("", false);
+            v.try_words()
+        };
+        assert_eq!(after(&[]).0, "Nothing was heard");
+        assert_eq!(after(&[("qwen", true)]).0, "Works so far");
+        assert_eq!(after(&[("qwen", true); 3]).0, "Works well");
+        let bad = after(&[("qwen", true), ("Quinn", false), ("Quinn", false)]);
+        assert!(bad.0 == "Often missed" && bad.1.starts_with("1 of 3") && bad.1.contains("count too"), "{bad:?}");
+        let bad = after(&[("when", false), ("when", false)]);
+        assert!(!bad.1.contains("count"), "nothing here can count: {bad:?}");
+    }
+
+    #[test]
+    fn what_was_misheard_can_count_as_the_name() {
+        let mut v = on_voice();
+        v.heard("Quinn", false);
+        v.heard("", false);
+        for s in ["Quinn", "quinn.", "Qwen", "", "...", "when", "Thank you.", "Okay", "Al", "this is far too long to be anybody's name"] {
+            count(&mut v.config.voice, s);
+        }
+        assert_eq!(v.config.voice.sounds, ["quinn"]);
+        assert!(v.wakes(&v.tries[0]) && v.try_words().1.starts_with("1 of 1"));
+        // Taken back, also when the voice already knew it.
+        v.tries[0].ok = true;
+        v.config.voice.sounds.clear();
+        v.uncount("quinn");
+        assert!(!v.wakes(&v.tries[0]));
+        for i in 0..20 {
+            count(&mut v.config.voice, &format!("Name {i} there"));
+        }
+        assert_eq!(v.config.voice.sounds.len(), MOST_SOUNDS);
+        assert_eq!(v.config.voice.sounds[0], "name 0 there");
+        rename(&mut v.config.voice, "qwen");
+        assert_eq!(v.config.voice.sounds.len(), MOST_SOUNDS, "it is still the same name");
+        rename(&mut v.config.voice, "Jarvis");
+        assert!(v.config.voice.name == "Jarvis" && v.config.voice.sounds.is_empty());
+    }
+
+    #[test]
+    fn short_names_get_longer_ones_to_choose_from() {
+        let wrong = |n: &str| (letters(n).len() < 5).then_some("Short");
+        assert_eq!(longer("qwen"), ["Hey Qwen", "Qwennie"]);
+        assert_eq!(longer("Quen"), ["Hey Quen", "Quennie"]);
+        assert_eq!(longer("Mark"), ["Hey Mark", "Markie"]);
+        assert_eq!(longer("Dean"), ["Hey Dean", "Deanie"]);
+        assert_eq!((longer("Max"), longer("Zoe")), (vec!["Hey Max".to_string()], vec!["Hey Zoe".to_string()]));
+        assert!(longer("R2").is_empty() && longer("").is_empty());
+        let a = advice("qwen", wrong).unwrap();
+        assert!(a.contains("Try it below") && a.contains("\u{201c}Hey Qwen\u{201d} or \u{201c}Qwennie\u{201d}"), "{a}");
+        assert!(advice("R2", wrong).unwrap().contains("two or three syllables"));
+        assert_eq!(advice("Jarvis", wrong), None);
+        assert_eq!(advice("Computer", |_| Some("Said often")).unwrap(), "Said often");
+    }
+
+    #[test]
+    fn what_the_name_rows_offer() {
+        let text = Text::new();
+        let acts = |name: &str| {
+            let v = examples().into_iter().find(|e| e.0 == name).unwrap().1;
+            let l = layout(&v, (880.0, 640.0), 1.0, 1.0, &text);
+            l.items.iter().filter_map(|i| match &i.act { Some(Act::Set(s)) => Some((s.clone(), i.say.clone())), _ => None }).collect::<Vec<_>>()
+        };
+        let has = |a: &[(Set, String)], s: Set| a.iter().find(|x| x.0 == s).map(|x| x.1.clone());
+        let a = acts("Voice, tried");
+        assert_eq!(has(&a, Set::Count("Quinn".into())).unwrap(), "Count Quinn too");
+        assert!(has(&a, Set::Count("when".into())).is_none() && has(&a, Set::Count("qwen".into())).is_none());
+        let a = acts("Voice, counted");
+        assert!(has(&a, Set::Count("Quinn".into())).is_none());
+        assert_eq!(has(&a, Set::Uncount("quinn".into())).unwrap(), "Remove quinn");
+        assert!(!acts("Voice, many").iter().any(|a| matches!(a.0, Set::Count(_))), "no more than 8");
+        assert_eq!(has(&acts("Voice, trying"), Set::TryName).unwrap(), "Stop trying the name");
+        let a = acts("History");
+        assert!(has(&a, Set::OpenLogs(true)).is_some() && has(&a, Set::OpenLogs(false)).is_some() && has(&a, Set::Detailed).is_some());
     }
 }
