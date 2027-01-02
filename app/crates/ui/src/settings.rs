@@ -101,6 +101,8 @@ pub enum Set {
     Detailed,
     /// The folder of the detailed logs, or of the log of steps.
     OpenLogs(bool),
+    /// Ends DeepDive altogether.
+    Quit,
 }
 
 /// A field grows to this many lines and scrolls after that.
@@ -368,6 +370,8 @@ pub fn kind_name(k: Kind) -> &'static str {
         Kind::LmStudio => "LM Studio",
         Kind::HuggingFace => "Hugging Face",
         Kind::OpenRouter => "OpenRouter",
+        Kind::Nvidia => "NVIDIA NIM",
+        Kind::FreeLlmApi => "FreeLLMAPI",
         Kind::OpenAi => "OpenAI or similar",
         Kind::Anthropic => "Anthropic",
         Kind::OpenJarvis => "OpenJarvis",
@@ -382,6 +386,8 @@ fn short(k: Kind) -> &'static str {
         Kind::LmStudio => "lm-studio",
         Kind::HuggingFace => "hugging-face",
         Kind::OpenRouter => "openrouter",
+        Kind::Nvidia => "nvidia",
+        Kind::FreeLlmApi => "freellmapi",
         Kind::OpenAi => "openai",
         Kind::Anthropic => "anthropic",
         Kind::OpenJarvis => "openjarvis",
@@ -400,6 +406,8 @@ pub fn away(p: &Provider) -> Option<String> {
     let usual = match p.kind {
         Kind::HuggingFace => "Hugging Face",
         Kind::OpenRouter => "OpenRouter",
+        Kind::Nvidia => "NVIDIA",
+        Kind::FreeLlmApi => "FreeLLMAPI's online services",
         Kind::OpenAi => "OpenAI",
         Kind::Anthropic => "Anthropic",
         _ => "",
@@ -407,7 +415,7 @@ pub fn away(p: &Provider) -> Option<String> {
     match host(&p.url) {
         "" if usual.is_empty() => None,
         "" => Some(usual.into()),
-        "localhost" | "127.0.0.1" | "::1" => None,
+        "localhost" | "127.0.0.1" | "::1" => (p.kind == Kind::FreeLlmApi).then(|| usual.into()),
         h => Some(h.to_string()),
     }
 }
@@ -416,6 +424,7 @@ pub fn away(p: &Provider) -> Option<String> {
 fn key_page(k: Kind) -> Option<&'static str> {
     Some(match k {
         Kind::OpenRouter => "https://openrouter.ai/keys",
+        Kind::Nvidia => "https://build.nvidia.com/settings/api-keys",
         Kind::Anthropic => "https://platform.claude.com/settings/keys",
         Kind::OpenAi => "https://platform.openai.com/api-keys",
         Kind::HuggingFace => "https://huggingface.co/settings/tokens",
@@ -429,7 +438,7 @@ fn called(q: &Provider) -> &str {
 }
 
 fn wants_key(k: Kind) -> bool {
-    matches!(k, Kind::HuggingFace | Kind::OpenRouter | Kind::OpenAi | Kind::Anthropic | Kind::LmStudio | Kind::LlamaCpp)
+    matches!(k, Kind::HuggingFace | Kind::OpenRouter | Kind::Nvidia | Kind::FreeLlmApi | Kind::OpenAi | Kind::Anthropic | Kind::LmStudio | Kind::LlamaCpp)
 }
 
 /// Writes a page from top to bottom, as cards of rows.
@@ -642,16 +651,19 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
         let (p, name, icon) = PAGES[i];
         Btn::new(("page", i as u32), name, Look::Nav(icon, p == v.page), Act::Set(Set::Page(p)))
     };
+    // Not a page, so it stands apart from them.
+    let off = || Btn::new(("quit", 0), "Stop DeepDive", Look::Nav(Icon::Close, false), Act::Set(Set::Quit));
     // The list of pages: a column on the left, or rows across the top of a narrow window.
     if narrow {
         let (mut px, mut py) = (b.px(16.0), b.px(12.0));
         let mut tall = 0.0;
-        for i in 0..PAGES.len() {
-            let (bw, bh) = b.button_size(PAGES[i].1, Look::Nav(PAGES[i].2, false));
+        for i in 0..=PAGES.len() {
+            let it = if i < PAGES.len() { nav(i) } else { off() };
+            let (bw, bh) = b.button_size(&it.label, it.look);
             if px + bw > w - b.px(16.0) {
                 (px, py) = (b.px(16.0), py + bh + b.px(2.0));
             }
-            b.button(nav(i), px, py);
+            b.button(it, px, py);
             (px, tall) = (px + bw + b.px(2.0), bh);
         }
         (x, y, inner) = (b.px(16.0), py + tall + b.px(4.0), w - 2.0 * b.px(16.0));
@@ -665,9 +677,13 @@ pub fn layout(v: &View, (w, h): (f32, f32), scale: f32, zoom: f32, text: &Text) 
         let (tw, th) = (text.width("DeepDive", f), text.line(f));
         b.put(("brand", 0), R::new(at, b.px(20.0) + ((mark - th) / 2.0).round(), tw, th), What::Text { lines: vec!["DeepDive".into()], font: f, role: Role::Text, lead: th }, None);
         let mut py = b.px(20.0) + mark.max(th) + b.px(20.0);
-        for i in 0..PAGES.len() {
-            let row = b.button_size(PAGES[i].1, Look::Nav(PAGES[i].2, false)).1.max(b.px(36.0));
-            b.button(nav(i), side, py);
+        for i in 0..=PAGES.len() {
+            let it = if i < PAGES.len() { nav(i) } else { off() };
+            if i == PAGES.len() {
+                py += b.px(16.0);
+            }
+            let row = b.button_size(&it.label, it.look).1.max(b.px(36.0));
+            b.button(it, side, py);
             let it = b.items.last_mut().unwrap();
             (it.at.w, it.at.h) = (column, row);
             py += row + b.px(2.0);
@@ -938,7 +954,7 @@ fn adding_page(v: &View, p: &mut Pen) {
     };
     p.card("A company on the internet", "Larger and better models. You need a key from the company");
     p.gap(8.0);
-    for (k, what) in [(Kind::OpenRouter, "one key for hundreds of models, some free"), (Kind::Anthropic, "Claude"), (Kind::OpenAi, "GPT, or any service that works the same way"), (Kind::HuggingFace, "open models")] {
+    for (k, what) in [(Kind::OpenRouter, "one key for hundreds of models, some free"), (Kind::Nvidia, "Nemotron and others, free for trying out"), (Kind::Anthropic, "Claude"), (Kind::OpenAi, "GPT, or any service that works the same way"), (Kind::HuggingFace, "open models"), (Kind::FreeLlmApi, "many free models, through a program you run")] {
         p.choice(("add", k as u32), kind_name(k), what, false, Set::Add(k));
     }
     p.gap(8.0);
@@ -978,13 +994,17 @@ fn model_page(v: &View, name: &str, p: &mut Pen) {
     p.gap(4.0);
     let place = away(q).map_or("Runs on this computer".to_string(), |h| format!("Runs at {h}, not on this computer"));
     p.words(&place, 13.0, false, Role::Soft);
+    if q.kind == Kind::Nvidia {
+        p.gap(4.0);
+        p.words("NVIDIA allows this for trying out only, not with personal data, and may use what is sent to improve its models. Do not use it for private messages or documents.", 13.0, false, Role::AccentText);
+    }
     if q.kind != Kind::Bundled {
         p.card("", "");
         // The address matters first where there is no usual one, and hardly anyone needs it elsewhere.
-        let own = matches!(q.kind, Kind::OpenAi | Kind::LlamaCpp | Kind::Ollama | Kind::LmStudio | Kind::OpenJarvis);
+        let own = matches!(q.kind, Kind::OpenAi | Kind::FreeLlmApi | Kind::LlamaCpp | Kind::Ollama | Kind::LmStudio | Kind::OpenJarvis);
         if own || !q.url.is_empty() {
             let help = if q.kind == Kind::OpenAi { "Leave it empty for OpenAI itself" } else { "Leave it empty unless you changed it" };
-            p.field(Slot::Address, "Address", help, "The usual one");
+            p.field(Slot::Address, "Address", help, if q.kind == Kind::FreeLlmApi { "http://127.0.0.1:31415" } else { "The usual one" });
         }
         if wants_key(q.kind) {
             let optional = matches!(q.kind, Kind::LmStudio | Kind::LlamaCpp);
@@ -1007,7 +1027,9 @@ fn model_page(v: &View, name: &str, p: &mut Pen) {
         if q.kind != Kind::OpenJarvis {
             let hint = match q.kind {
                 Kind::OpenRouter => "anthropic/claude-haiku-5.5",
+                Kind::Nvidia => "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 Kind::Anthropic => "claude-haiku-5-5",
+                Kind::FreeLlmApi => "auto",
                 Kind::HuggingFace | Kind::OpenAi => "The name of the model",
                 _ => "The first one it offers",
             };
@@ -1589,6 +1611,7 @@ impl Settings {
     /// Works out the page again and puts the text fields where they belong.
     fn again(&mut self, a: &mut App) {
         self.motion = a.config.look.motion && a.prefs.motion;
+        edit::set_motion(self.motion);
         self.soften();
         self.laid = layout(&self.view, self.size(), self.scale, a.prefs.zoom, &a.text);
         self.scroll = self.scroll.clamp(0.0, self.most());
@@ -2102,6 +2125,7 @@ impl Settings {
                 self.result(a, Ok(()), "Asked for. The island shows what came of it");
             }
             Set::Detailed => self.change(a, |c| c.detailed_logs = !c.detailed_logs),
+            Set::Quit => push(In::Menu(7)), // as from the menu near the clock
             Set::OpenLogs(detailed) => {
                 let dir = if detailed { deepdive_types::trace::folder() } else { config::home().join("runs") };
                 let _ = std::fs::create_dir_all(&dir);
@@ -2490,6 +2514,8 @@ mod tests {
         assert_eq!(p(Kind::Anthropic, "").as_deref(), Some("Anthropic"));
         assert_eq!(p(Kind::OpenAi, "https://openrouter.ai/api/v1").as_deref(), Some("openrouter.ai"));
         // Looks local, is not.
+        assert_eq!(p(Kind::FreeLlmApi, "").as_deref(), Some("FreeLLMAPI's online services"));
+        assert_eq!(p(Kind::FreeLlmApi, "http://127.0.0.1:31415").as_deref(), Some("FreeLLMAPI's online services"));
         assert_eq!(p(Kind::Ollama, "http://localhost.evil.example/").as_deref(), Some("localhost.evil.example"));
         assert_eq!(p(Kind::Ollama, "http://127.0.0.1@evil.example/").as_deref(), Some("evil.example"));
         assert_eq!(p(Kind::Ollama, "http://192.168.1.9:11434").as_deref(), Some("192.168.1.9"));

@@ -323,6 +323,39 @@ fn ollama() {
 }
 
 #[test]
+fn an_answer_can_be_held_to_a_shape() {
+    let f = fake(|a, out| match a.line.contains("/api/chat") {
+        true => chunks(out, 1, &[b"{\"message\":{\"content\":\"{}\"},\"done\":true,\"done_reason\":\"stop\"}\n"]),
+        false => chunks(out, 1, &[b"data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"]),
+    });
+    let ask = [Message { role: "user".into(), content: "Next?".into(), ..Message::default() }];
+    let shape = json!({"anyOf": [{"type": "object"}]});
+    for (kind, model) in [(Kind::LlamaCpp, "any"), (Kind::LmStudio, "gemma"), (Kind::Ollama, "qwen3.5:2b")] {
+        let s = f.service(kind, model, "");
+        assert!(s.guided(), "a model on this computer is guided");
+        assert_eq!(s.chat_as(&ask, 50, &shape, &mut |_| true).unwrap(), "{}");
+        let b = f.last().body;
+        let (sent, heat) = if kind == Kind::Ollama { (&b["format"], &b["options"]["temperature"]) } else { (&b["response_format"]["json_schema"]["schema"], &b["temperature"]) };
+        assert_eq!((sent, heat, &b["stream"]), (&shape, &json!(0), &json!(true)), "{kind:?}");
+    }
+    assert!(!trial(&f.url, "anthropic/claude-haiku-5.5").guided(), "one on the internet works as before");
+}
+
+#[test]
+fn a_server_that_knows_no_shapes_is_asked_without() {
+    let f = fake(|a, out| match a.body.get("response_format") {
+        Some(_) => reply(out, 400, "", r#"{"error":{"message":"response_format is not supported"}}"#),
+        None => chunks(out, 1, &[b"data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"]),
+    });
+    let ask = [Message { role: "user".into(), content: "Next?".into(), ..Message::default() }];
+    let s = f.service(Kind::LlamaCpp, "any", "");
+    for asked in [3, 4] {
+        assert_eq!(s.chat_as(&ask, 50, &json!({"type": "object"}), &mut |_| true).unwrap(), "{}");
+        assert_eq!(f.count(), asked, "first without the extra settings, then without the shape, and from then on at once");
+    }
+}
+
+#[test]
 fn a_picture_goes_where_each_service_wants_it() {
     let f = fake(|_, out| reply(out, 500, "", "{}"));
     let ask = [Message { role: "system".into(), content: "Look.".into(), ..Message::default() }, Message { role: "user".into(), content: "What is this?".into(), picture: "/9j/AA==".into() }];
@@ -603,6 +636,16 @@ fn cloud_needs_permission_and_a_key() {
     let s = why(config(Kind::Ollama, "http://localhost:11434/v1/", "qwen3.5:4b", "", false)).unwrap();
     assert!(s.local && s.plans);
     assert!(!why(config(Kind::Ollama, "", "qwen3.5:0.8b", "", false)).unwrap().plans);
+    // It answers at an address of this computer and passes on what it gets.
+    for url in ["", "http://127.0.0.1:31415", "http://localhost:31415/v1"] {
+        assert!(why(config(Kind::FreeLlmApi, url, "", "k", false)).unwrap_err().contains("allow_cloud"), "{url}");
+        let s = why(config(Kind::FreeLlmApi, url, "", "k", true)).unwrap();
+        assert!(!s.local && s.plans, "{url}");
+    }
+    assert!(why(config(Kind::FreeLlmApi, "", "", "", true)).unwrap_err().contains("needs a key"));
+    // One on this computer only picks from the steps there are, which takes less. Elsewhere it has to think them up.
+    assert!(why(config(Kind::Ollama, "", "qwen3.5:2b", "", false)).unwrap().plans);
+    assert!(!why(config(Kind::Ollama, "https://ollama.example", "qwen3.5:2b", "k", true)).unwrap().plans);
 }
 
 /// The way the settings page sets it up: a key, and a name with a company in front.
@@ -885,6 +928,65 @@ fn quick_decisions_are_for_decision_models() {
     let f = fake(|_, out| reply(out, 200, "", &makes("text")));
     assert!(trial(&f.url, "p/writer").weigh("Which one helps?", "find my resume", &["Finding files".into()]).is_err());
     assert!(f.asked.lock().unwrap().iter().all(|a| a.line.starts_with("GET")));
+}
+
+/// As NVIDIA lists and answers. Its list is for everybody, its models are not.
+fn nvidia() -> Fake {
+    let list = json!({"object": "list", "data": [
+        {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "object": "model", "owned_by": "nvidia"},
+        {"id": "nvidia/picks-8b", "object": "model", "supported_endpoints": ["/v1/decisions", "/v1/systemone"]},
+        {"id": "nvidia/nemotron-3.5-embed-1b", "object": "model"},
+        {"id": "nvidia/llama-3.1-nemotron-safety-guard-8b-v3", "object": "model"},
+    ]}).to_string();
+    fake(move |a, out| match a.line.as_str() {
+        "GET /v1/models HTTP/1.1" => reply(out, 200, "", &list),
+        "POST /v1/systemone HTTP/1.1" => reply(out, 200, "", r#"{"model":"m","answers":{"control":{"type":"choice","choice":"c001","probabilities":{"c001":0.9,"none":0.1},"confidence":0.9}},"usage":{"input_tokens":1,"output_tokens":1}}"#),
+        "POST /v1/chat/completions HTTP/1.1" if a.body["model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b" => match a.body["stream"] == true {
+            true => chunks(out, 200, &[b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"]),
+            false => reply(out, 200, "", &openai("{\"control\": 2, \"sure\": 90}")),
+        },
+        _ => reply(out, 404, "", r#"{"error":{"message":"not here"}}"#),
+    })
+}
+
+#[test]
+fn nvidias_own_service() {
+    let key = Key::new("nv", "nvapi-not-a-real-key");
+    let f = nvidia();
+    let s = f.cloud(Kind::Nvidia, "", &key.0);
+    assert!(s.skills().plans && s.skills().sees && !s.skills().local && s.label().starts_with("NVIDIA NIM: nvidia/nemotron-3.5-super"));
+    assert_eq!(say(&s).unwrap().0, "Hello");
+    let a = f.last();
+    assert!(a.headers.contains("Authorization: Bearer nvapi-not-a-real-key\r\n"));
+    assert_eq!((&a.body["reasoning_effort"], &a.body["model"]), (&json!("low"), &json!("nvidia/nemotron-3.5-super-vl-120b-a12b")), "it thinks a little about a step");
+    assert_eq!(s.choose("slant it", "Notes", &options()).unwrap().index, Some(1));
+    assert_eq!(f.last().body["reasoning_effort"], "none", "and not at all about a pick");
+    // Other models may not know that setting.
+    let _ = say(&f.cloud(Kind::Nvidia, "x/other", &key.0));
+    let chat = |a: &&Asked| a.line.starts_with("POST") && a.body["model"] == "x/other";
+    assert!(f.asked.lock().unwrap().iter().find(chat).unwrap().body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn nvidias_decision_models() {
+    let key = Key::new("nv2", "nvapi-not-a-real-key");
+    let f = nvidia();
+    let s = f.cloud(Kind::Nvidia, "nvidia/picks-8b", &key.0);
+    let c = s.weigh("Which one helps?", "find my resume", &["Finding files".into(), "The web".into()]).unwrap();
+    assert_eq!((c.index, f.last().line.as_str()), (Some(0), "POST /v1/systemone HTTP/1.1"));
+    assert!(!f.asked.lock().unwrap()[0].headers.to_lowercase().contains("authorization"), "the list is asked for without the key");
+    assert!(f.cloud(Kind::Nvidia, "nvidia/gone", &key.0).weigh("a", "b", &["c".into()]).is_err());
+    let all = offered("x", &config(Kind::Nvidia, &f.url, "", "not-looked-for", false)).unwrap();
+    assert_eq!(all, [offer("nvidia/nemotron-3.5-super-vl-120b-a12b", false, true), offer("nvidia/picks-8b", false, false)]);
+}
+
+#[test]
+fn free_requests_that_are_used_up_are_no_missing_credit() {
+    let f = fake(|_, out| reply(out, 429, "", r#"{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429}}"#));
+    let said = say(&trial(&f.url, "a/b:free")).unwrap_err().to_string();
+    assert!(said.contains("free requests for today") && !said.contains("no credit left"), "{said}");
+    let f = fake(|_, out| reply(out, 402, "", r#"{"error":{"message":"Insufficient credits","code":402}}"#));
+    assert!(say(&trial(&f.url, "a/b")).unwrap_err().to_string().contains("no credit left"));
 }
 
 // ---- what a provider has

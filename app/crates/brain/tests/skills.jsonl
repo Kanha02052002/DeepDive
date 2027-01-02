@@ -51,3 +51,7 @@
 {"request": "open youtube and play some jazz", "skill": "", "aside": false}
 {"request": "tell me the time in Tokyo", "skill": "", "aside": true}
 {"request": "open the settings page for bluetooth", "skill": "", "aside": true}
+{"request": "open whatsapp and send a message to Mira for a good night", "skill": "send-a-message", "aside": false}
+{"request": "message Jonas on telegram saying I will be ten minutes late", "skill": "send-a-message", "aside": false}
+{"request": "write an email to my landlord about the broken heater", "skill": "send-a-message", "aside": true}
+{"request": "turn off message notifications", "skill": "", "aside": true}

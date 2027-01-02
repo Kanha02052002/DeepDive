@@ -764,6 +764,10 @@ impl App {
             }
             a => a,
         };
+        let a = match a {
+            Act::Run(words) if crate::story::leaves(&words, self.story.busy()) => Act::Quit,
+            a => a,
+        };
         let opened = matches!(a, Act::Open | Act::Again(_));
         if let (Act::Open, View::Asking(_)) = (&a, self.story.view()) {
             // The shortcut or the tray while a question is up: answer it with the keyboard.
@@ -1163,6 +1167,7 @@ impl App {
 
     /// Puts the real text box where the scene has its field, once the island has stopped growing.
     fn place_box(&mut self, settled: bool) {
+        edit::set_motion(self.motion());
         let field = self.stage.scene.items.iter().find_map(|i| if let What::Field { font, boxed, .. } = i.what { Some((i.at, font, boxed)) } else { None });
         let Some((f, font, boxed)) = field else {
             if self.edit_at.take().is_some() {

@@ -93,9 +93,16 @@ pub fn launch(app: &App, way: Way) -> Result<Started, ScreenError> {
 }
 
 /// Hands a website, folder or settings page to Windows. Checked here as well, whatever the caller did.
-pub fn go(to: &str, way: Way) -> Result<(), ScreenError> {
+pub fn go(to: &str, browser: &str, way: Way) -> Result<(), ScreenError> {
     if !safe_address(to) {
         return Err(ScreenError::Refused("that is not a website, a known folder or a settings page".into()));
+    }
+    // Only these, and only with a website: the address is checked above, so it holds no space or quote that would split it.
+    if to.starts_with("http") && ["chrome", "msedge", "firefox", "brave"].contains(&browser) {
+        // One that is not installed is no reason to stay here.
+        if run(format!("{browser}.exe"), to.to_string(), way, "it").is_ok() {
+            return Ok(());
+        }
     }
     execute(to.to_string(), way, "it").map(drop)
 }
@@ -161,12 +168,17 @@ pub fn sound(percent: Option<u32>, mute: Option<bool>) -> Result<(), ScreenError
 }
 
 fn execute(file: String, way: Way, what: &'static str) -> Result<Started, ScreenError> {
+    run(file, String::new(), way, what)
+}
+
+fn run(file: String, with: String, way: Way, what: &'static str) -> Result<Started, ScreenError> {
     let r = shell(10_000, move || unsafe {
-        let file = HSTRING::from(file);
+        let (file, with) = (HSTRING::from(file), HSTRING::from(with));
         let mut e = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
             lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(with.as_ptr()),
             // Only a request: many apps come to the front all the same.
             nShow: if way == Way::Front { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE }.0,
             ..Default::default()

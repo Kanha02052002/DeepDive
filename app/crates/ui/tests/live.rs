@@ -592,8 +592,13 @@ fn person() {
     }
     println!("hides for a full-screen window, but not with a question");
 
+    // The way out in the settings; the menus do the same.
+    tell("menu 5");
+    until("settings open for the way out", || find(pid, "DeepDiveSettings").is_some());
+    let set = find(pid, "DeepDiveSettings").unwrap();
+    until("the way out is there", || eyes.all(set).iter().any(|e| e.0 == "Stop DeepDive"));
     let quit = Instant::now();
-    tell("menu 7");
+    eyes.press(set, "Stop DeepDive");
     assert_eq!(said.next("quit"), "Quit");
     assert_eq!(said.next("closed"), "closed");
     println!("closes in {} ms", quit.elapsed().as_millis());

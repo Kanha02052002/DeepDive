@@ -357,7 +357,7 @@ fn browsing(r: &Rig) {
     r.desk.with(|w| {
         w.windows.push((window(5, "New Tab - Google Chrome", "chrome"), vec![el(1, Role::Field, "Address and search bar"), el(2, Role::Link, "Images")]));
         w.hook = Some(Box::new(|w: &mut World, _, a: &Action| {
-            if let Action::Go { to } = a {
+            if let Action::Go { to, .. } = a {
                 if to.starts_with("http") {
                     let i = w.windows.iter().position(|w| w.0.id == 5).unwrap();
                     let mut b = w.windows.remove(i);

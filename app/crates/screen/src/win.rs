@@ -67,6 +67,19 @@ pub fn captions(h: HWND) -> u64 {
     sum.0
 }
 
+/// The visible windows inside a window, outer ones first.
+pub fn inside(h: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        if IsWindowVisible(h).as_bool() {
+            (*(l.0 as *mut Vec<HWND>)).push(h);
+        }
+        TRUE
+    }
+    let mut all: Vec<HWND> = vec![];
+    let _ = unsafe { EnumChildWindows(h, Some(each), LPARAM(&mut all as *mut _ as isize)) };
+    all
+}
+
 pub fn exists(h: HWND) -> bool {
     unsafe { IsWindow(h).as_bool() }
 }

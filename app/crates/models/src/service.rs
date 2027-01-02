@@ -7,6 +7,7 @@
 //! - Hugging Face: huggingface.co/docs/inference-providers/tasks/chat-completion
 //! - OpenAI: developers.openai.com/api/docs/guides/structured-outputs and the chat completions reference
 //! - OpenRouter: openrouter.ai/docs/guides/features/decisions and /decisions-schema, for models that only pick
+//! - NVIDIA: build.nvidia.com/<model>/apireference.md, 29 December 2026
 //! - Anthropic: platform.claude.com/docs/en/build-with-claude/structured-outputs and /streaming
 //!
 //! Only llama.cpp gives usable probabilities for a fixed list of answers. Every other service is asked for JSON holding
@@ -37,7 +38,7 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// How long Ollama keeps a model in memory after the last request.
 const KEEP: &str = "15m";
 
-/// What a model on OpenRouter answers with.
+/// What a model on OpenRouter or at NVIDIA answers with.
 #[derive(Clone, Copy, PartialEq)]
 enum Makes {
     Text,
@@ -80,7 +81,7 @@ impl Service {
     }
 
     fn needs_key(&self) -> bool {
-        self.key.is_empty() && matches!(self.client.place().as_str(), "router.huggingface.co" | "openrouter.ai" | "api.openai.com" | "api.anthropic.com")
+        self.key.is_empty() && (self.kind == Kind::FreeLlmApi || matches!(self.client.place().as_str(), "router.huggingface.co" | "openrouter.ai" | "integrate.api.nvidia.com" | "api.openai.com" | "api.anthropic.com"))
     }
 
     /// The same, but a missing key is no reason to refuse.
@@ -91,6 +92,8 @@ impl Service {
             Kind::LmStudio => ("http://127.0.0.1:1234", "LM Studio"),
             Kind::HuggingFace => ("https://router.huggingface.co", "Hugging Face"),
             Kind::OpenRouter => ("https://openrouter.ai/api", "OpenRouter"),
+            Kind::Nvidia => ("https://integrate.api.nvidia.com", "NVIDIA NIM"),
+            Kind::FreeLlmApi => ("http://127.0.0.1:31415", "FreeLLMAPI"),
             Kind::OpenAi => ("https://api.openai.com", "OpenAI"),
             Kind::Anthropic => ("https://api.anthropic.com", "Anthropic"),
             Kind::OpenJarvis => return Err(ModelError::Failed("OpenJarvis is opened by its own link, not here".into())),
@@ -115,6 +118,9 @@ impl Service {
         let model = match (p.model.trim(), kind) {
             ("", Kind::Anthropic) => "claude-haiku-5-5",
             ("", Kind::OpenRouter) => "anthropic/claude-haiku-5.5",
+            ("", Kind::Nvidia) => "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            // It picks a model that is free right now.
+            ("", Kind::FreeLlmApi) => "auto",
             ("", Kind::HuggingFace | Kind::OpenAi) => return Err(ModelError::Failed("choose a model for this service first".into())),
             (m, _) => m,
         };
@@ -136,7 +142,8 @@ impl Service {
 
     /// What is typed to it or shown to it stays on this computer.
     pub fn local(&self) -> bool {
-        self.near && !(self.kind == Kind::Ollama && passed_on(&self.model))
+        // Nor does the address say it all: these answer here and pass it on.
+        self.near && self.kind != Kind::FreeLlmApi && !(self.kind == Kind::Ollama && passed_on(&self.model))
     }
 
     fn patience(&self) -> Duration {
@@ -240,8 +247,10 @@ impl Service {
                     // OpenAI's own thinking models accept only the default.
                     b.insert("temperature".into(), 0.into());
                 }
-                if less_thinking && !self.near {
-                    b.insert("reasoning_effort".into(), "low".into());
+                // This one thinks as long as it can unless told otherwise, also for a single short step.
+                let long = self.kind == Kind::Nvidia && model.contains("nemotron-3.5-super");
+                if less_thinking && !self.near || long && !choosing {
+                    b.insert("reasoning_effort".into(), if long && choosing { "none" } else { "low" }.into());
                 }
                 if matches!(self.kind, Kind::LlamaCpp | Kind::Bundled) {
                     b.insert("chat_template_kwargs".into(), json!({"enable_thinking": false}));
@@ -345,14 +354,30 @@ impl Service {
         self.cannot_write(a.status).unwrap_or_else(|| self.explain(a.status, a.retry_after, a.json().unwrap_or(Value::Null)))
     }
 
-    /// What this model answers with, after OpenRouter refused a request. Anybody may ask that, so no key is sent.
+    /// These say what each of their models can do, to anybody.
+    fn tells(&self) -> bool {
+        matches!(self.kind, Kind::OpenRouter | Kind::Nvidia)
+    }
+
+    /// What this model answers with, after the service refused a request. No key is sent.
     fn makes(&self, status: u16) -> Option<Makes> {
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | ':' | '~');
-        if self.kind != Kind::OpenRouter || !matches!(status, 400 | 404 | 422) || !self.model.chars().all(plain) || self.model.contains("..") {
+        if !self.tells() || !matches!(status, 400 | 404 | 422) || !self.model.chars().all(plain) || self.model.contains("..") {
             return None;
         }
         let once = MAKES.lock().unwrap().entry((self.client.place(), self.model.clone())).or_default().clone();
         *once.get_or_init(|| {
+            if self.kind == Kind::Nvidia {
+                let answer = self.client.get(self.list_path()).bare().limit(Duration::from_secs(5)).send().ok()?;
+                let j = answer.json().filter(|_| answer.ok())?;
+                let all = j["data"].as_array()?;
+                return Some(match all.iter().find(|m| m["id"] == *self.model) {
+                    None => Makes::NoSuchModel,
+                    Some(m) if only_decides(m) => Makes::Decisions,
+                    Some(_) if other_work(&self.model) => Makes::Other,
+                    Some(_) => Makes::Text,
+                });
+            }
             let answer = self.client.get(&format!("/v1/models/{}/endpoints", self.model)).bare().limit(Duration::from_secs(5)).send().ok()?;
             if answer.status == 404 {
                 return Some(Makes::NoSuchModel);
@@ -367,10 +392,10 @@ impl Service {
         })
     }
 
-    /// True once OpenRouter has said that this model can only pick.
+    /// True once the service has said that this model can only pick.
     fn only_picks(&self) -> bool {
         let all = MAKES.lock().unwrap();
-        self.kind == Kind::OpenRouter && all.get(&(self.client.place(), self.model.clone())).is_some_and(|m| m.get() == Some(&Some(Makes::Decisions)))
+        self.tells() && all.get(&(self.client.place(), self.model.clone())).is_some_and(|m| m.get() == Some(&Some(Makes::Decisions)))
     }
 
     /// The reason for a refusal when it is that this model does not write at all.
@@ -433,6 +458,8 @@ impl Service {
         let text = match status {
             401 if self.key.is_empty() => return ModelError::Key(format!("{who} needs a key; add one in settings")),
             401 => return ModelError::Key(format!("{who} did not accept the key called \"{}\"", self.key)),
+            // Read before anything about credit, which some of these answers offer as a way to get more.
+            429 if has(&["per-day", "per day"]) => format!("{who} has given this account all its free requests for today; try again tomorrow or choose another model"),
             _ if has(&["insufficient_quota", "billing", "credit"]) || status == 402 => format!("{who} says there is no credit left on this account"),
             403 => return ModelError::Key(format!("{who} says this key may not do that")),
             404 if matches!(self.makes(404), Some(Makes::Text | Makes::Decisions)) => format!("{who} has \"{model}\", but found nobody who may run it for this account"),
@@ -574,7 +601,8 @@ impl Service {
             "state": state,
             "questions": {"control": {"type": "choice", "instructions": which, "criteria": options}},
         });
-        let answer = self.post("/v1/decisions", &body).limit(Duration::from_secs(30)).send().map_err(|e| self.lost(e))?;
+        let path = if self.kind == Kind::Nvidia { "/v1/systemone" } else { "/v1/decisions" };
+        let answer = self.post(path, &body).limit(Duration::from_secs(30)).send().map_err(|e| self.lost(e))?;
         let j = answer.json().unwrap_or(Value::Null);
         if !answer.ok() {
             return Err(self.explain(answer.status, answer.retry_after, j));
@@ -598,7 +626,7 @@ impl Service {
     /// The models this service has now, by name. Sends the key only where the list is not public.
     pub fn offered(&self) -> Result<Vec<Offer>, String> {
         let first = || "Save the key first to see the models".to_string();
-        let public = self.kind == Kind::OpenRouter;
+        let public = self.tells();
         if self.needs_key() && !public {
             return Err(first());
         }
@@ -611,7 +639,7 @@ impl Service {
         };
         let call = self.client.get(path).limit(Duration::from_secs(10));
         let call = match self.kind {
-            Kind::OpenRouter => call.bare(),
+            Kind::OpenRouter | Kind::Nvidia => call.bare(),
             Kind::Anthropic => call.header("anthropic-version", ANTHROPIC_VERSION),
             _ => call,
         };
@@ -628,9 +656,10 @@ impl Service {
             .filter_map(|(id, m)| {
                 let holds = |list: &Value, what: &str| list.as_array().map(|l| l.iter().any(|x| x == what));
                 let makes = &m["architecture"]["output_modalities"];
-                let writes = holds(makes, "text").unwrap_or_else(|| !other_work(id) && !m["details"]["family"].as_str().is_some_and(|f| f.contains("bert")));
+                let decides = self.kind == Kind::Nvidia && only_decides(m);
+                let writes = !decides && holds(makes, "text").unwrap_or_else(|| !other_work(id) && !m["details"]["family"].as_str().is_some_and(|f| f.contains("bert")));
                 // A few of them only pull values out of a text, at another address.
-                let picks = public && holds(makes, "decisions") == Some(true) && holds(&m["endpoints"], "/api/v1/decisions") == Some(true);
+                let picks = decides || public && holds(makes, "decisions") == Some(true) && holds(&m["endpoints"], "/api/v1/decisions") == Some(true);
                 let price = &m["pricing"];
                 // Some cost nothing per word but something per request.
                 let nothing = price["prompt"] == "0" && price["completion"] == "0" && (price["request"].is_null() || price["request"] == "0");
@@ -661,9 +690,21 @@ impl Service {
         }
     }
 
-    pub fn chat_with(&self, messages: &[Message], max_tokens: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
-        let body = self.body(messages, max_tokens, true, None)?;
-        let mut stream = self.post(self.chat_path(), &body).limit(self.patience()).stream(&mut || piece("")).map_err(|e| self.lost(e))?;
+    /// `shape`: a JSON schema for the answer. A server that refuses it is asked again without.
+    pub fn chat_with(&self, messages: &[Message], max_tokens: u32, shape: Option<&Value>, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        let mut without = self.without.load(Relaxed);
+        let mut stream = loop {
+            let body = self.body(messages, max_tokens, true, shape.map(|s| (s.clone(), without)))?;
+            let stream = self.post(self.chat_path(), &body).limit(self.patience()).stream(&mut || piece("")).map_err(|e| self.lost(e))?;
+            if shape.is_some() && matches!(stream.status, 400 | 422) && without < 2 {
+                without += 1;
+                continue;
+            }
+            if shape.is_some() && stream.ok() {
+                self.without.store(without, Relaxed);
+            }
+            break stream;
+        };
         if !stream.ok() {
             let answer = stream.rest(Instant::now() + Duration::from_secs(10)).map_err(|e| self.lost(e))?;
             return Err(self.refused(&answer));
@@ -729,7 +770,7 @@ impl Model for Service {
     fn skills(&self) -> Skills {
         // llama.cpp serves one model and need not say which, so an unnamed one gets no benefit of the doubt.
         let named = !self.model.is_empty() || self.kind == Kind::LmStudio || self.kind == Kind::Ollama;
-        Skills { plans: named && !small(&self.model), local: self.local(), sees: sees(&self.model) }
+        Skills { plans: named && if self.local() { picks(&self.model) } else { !small(&self.model) }, local: self.local(), sees: sees(&self.model) }
     }
 
     fn choose(&self, request: &str, window: &str, options: &[String]) -> Result<Choice, ModelError> {
@@ -759,7 +800,15 @@ impl Model for Service {
     }
 
     fn chat(&self, messages: &[Message], max_tokens: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
-        self.chat_with(messages, max_tokens, piece)
+        self.chat_with(messages, max_tokens, None, piece)
+    }
+
+    fn guided(&self) -> bool {
+        self.local()
+    }
+
+    fn chat_as(&self, messages: &[Message], max_tokens: u32, shape: &Value, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.chat_with(messages, max_tokens, Some(shape), piece)
     }
 }
 
@@ -778,17 +827,31 @@ fn passed_on(model: &str) -> bool {
     model.ends_with("-cloud") || model.ends_with(":cloud")
 }
 
+/// True when NVIDIA's list gives a model an address for decisions. Those have none for writing.
+fn only_decides(m: &Value) -> bool {
+    m["supported_endpoints"].as_array().is_some_and(|all| all.iter().any(|e| e == "/v1/systemone"))
+}
+
 /// True when the name says that a model is for something else than writing. Most lists say nothing more about it.
 fn other_work(model: &str) -> bool {
     let m = model.to_lowercase();
-    ["embed", "minilm", "bge-", "rerank", "whisper", "transcribe", "tts", "dall-e", "-image", "moderation", "realtime", "sora-"].iter().any(|w| m.contains(w))
+    ["embed", "minilm", "bge-", "rerank", "whisper", "transcribe", "tts", "dall-e", "-image", "moderation", "realtime", "sora-", "safety-guard"].iter().any(|w| m.contains(w))
 }
 
 /// True when the name says the model has under 3 billion parameters ("0.8b", "1.5B", "500m"). Those cannot plan reliably.
 pub fn small(model: &str) -> bool {
+    below(model, 3.0)
+}
+
+/// A model on this computer is only asked to pick one of the steps that are possible. Measured with `brain/tests/small.rs`.
+pub fn picks(model: &str) -> bool {
+    !below(model, 1.5)
+}
+
+fn below(model: &str, billions: f32) -> bool {
     model.to_lowercase().split(['-', ':', '/', '_', ' ', '@']).any(|part| {
         let size = |unit: char| part.strip_suffix(unit).and_then(|n| n.parse::<f32>().ok());
-        size('b').is_some_and(|n| n < 3.0) || size('m').is_some()
+        size('b').is_some_and(|n| n < billions) || size('m').is_some()
     })
 }
 

@@ -77,6 +77,12 @@ fn risky(have: &[String]) -> Option<String> {
     plain.into_iter().find(|w| RISKY.contains(w)).map(Into::into).or_else(|| find(have, RISKY_PAIRS).map(|w| w.replace("don t", "don't")))
 }
 
+/// Does a control of this name send, delete, buy or the like? Agreeing and closing are not meant.
+pub fn acts(name: &str) -> bool {
+    const WAYS_ON: &[&str] = &["allow", "accept", "agree", "close", "quit", "exit", "yes", "ok", "confirm", "continue", "aceptar", "aceitar", "accepter", "akzeptieren", "accetta", "cerrar", "fechar", "fermer", "schließen", "chiudi", "sluiten"];
+    risky(&both_ways(name)).is_some_and(|w| !WAYS_ON.contains(&w.as_str()))
+}
+
 /// An entry of the Start menu that does more than open something, such as "Uninstall X".
 pub fn risky_name(name: &str) -> bool {
     risky(&both_ways(name)).is_some()

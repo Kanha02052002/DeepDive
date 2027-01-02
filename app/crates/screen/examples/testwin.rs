@@ -1,6 +1,7 @@
 //! A small window for the tests: ordinary controls, slow ones, a hang and a dialog.
 //! It prints what happened to it, so tests can check results without trusting the code under test.
 //! Arguments: --clock --video --unaware (no DPI support) --hang-ms N --delay-ms N --many N (extra buttons)
+//! --broken N (one part answers screen readers with an error, in one of several ways)
 //! --fresh (may still come to the front once by itself)
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -32,6 +33,132 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: u32, id: i32, x: i32, y
         let c = CreateWindowExW(ex, class, &HSTRING::from(text), style, x, y, w, h, parent, HMENU(id as _), None, None).unwrap();
         SendMessageW(c, WM_SETFONT, WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize), LPARAM(1));
         c
+    }
+}
+
+/// A part of the window with controls of its own, as a browser inside a program has them. One of them gives errors.
+mod broken {
+    use super::*;
+    use windows::Win32::System::{Com::SAFEARRAY, Ole::{SafeArrayCreateVector, SafeArrayPutElement}, Variant::VT_I4};
+    use windows::Win32::UI::Accessibility::*;
+
+    /// 1: a property, 2: what is inside, 3: its place, 4: what comes after it, 5: the whole frame.
+    pub static HOW: AtomicU32 = AtomicU32::new(0);
+    const NAMES: [&str; 6] = ["Frame", "First chat", "Stuck", "Send now", "Inside", "Deeper"];
+
+    #[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider)]
+    pub struct Part {
+        pub window: isize,
+        pub id: usize,
+    }
+
+    fn part(window: isize, id: usize) -> Result<IRawElementProviderFragment> {
+        Ok(Part { window, id }.into())
+    }
+    fn none<T>() -> Result<T> {
+        Err(Error::empty())
+    }
+    fn fails(id: usize, how: u32) -> bool {
+        id == 2 && HOW.load(Relaxed) == how
+    }
+
+    impl IRawElementProviderSimple_Impl for Part_Impl {
+        fn ProviderOptions(&self) -> Result<ProviderOptions> {
+            Ok(ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0))
+        }
+        fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
+            if p == UIA_InvokePatternId && ![0, 2].contains(&self.id) { unsafe { self.cast() } } else { none() }
+        }
+        #[allow(non_upper_case_globals)]
+        fn GetPropertyValue(&self, p: UIA_PROPERTY_ID) -> Result<VARIANT> {
+            if fails(self.id, 1) || self.id == 0 && HOW.load(Relaxed) == 5 {
+                return Err(E_FAIL.into());
+            }
+            Ok(match p {
+                UIA_NamePropertyId => NAMES[self.id].into(),
+                UIA_ControlTypePropertyId => if [0, 2].contains(&self.id) { UIA_GroupControlTypeId.0 } else { UIA_ButtonControlTypeId.0 }.into(),
+                UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId | UIA_IsEnabledPropertyId => true.into(),
+                _ => VARIANT::default(),
+            })
+        }
+        fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+            if self.id == 0 { unsafe { UiaHostProviderFromHwnd(HWND(self.window as _)) } } else { none() }
+        }
+    }
+
+    impl IRawElementProviderFragment_Impl for Part_Impl {
+        #[allow(non_upper_case_globals)]
+        fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
+            if d == NavigateDirection_FirstChild && fails(self.id, 2) || d == NavigateDirection_NextSibling && fails(self.id, 4) {
+                return Err(E_FAIL.into());
+            }
+            let to = match (self.id, d) {
+                (0, NavigateDirection_FirstChild) => 1,
+                (0, NavigateDirection_LastChild) => 3,
+                (2, NavigateDirection_FirstChild | NavigateDirection_LastChild) => 4,
+                (4, NavigateDirection_NextSibling) => 5,
+                (5, NavigateDirection_PreviousSibling) => 4,
+                (1 | 2, NavigateDirection_NextSibling) => self.id + 1,
+                (2 | 3, NavigateDirection_PreviousSibling) => self.id - 1,
+                (1..=3, NavigateDirection_Parent) => 0,
+                (4 | 5, NavigateDirection_Parent) => 2,
+                _ => return none(),
+            };
+            part(self.window, to)
+        }
+        fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+            if self.id == 0 {
+                return none();
+            }
+            unsafe {
+                let a = SafeArrayCreateVector(VT_I4, 0, 2);
+                for (i, v) in [UiaAppendRuntimeId as i32, self.id as i32].iter().enumerate() {
+                    SafeArrayPutElement(a, &(i as i32), v as *const i32 as _)?;
+                }
+                Ok(a)
+            }
+        }
+        fn BoundingRectangle(&self) -> Result<UiaRect> {
+            if fails(self.id, 3) {
+                return Err(E_FAIL.into());
+            }
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(HWND(self.window as _), &mut r)? };
+            Ok(UiaRect { left: r.left as f64, top: r.top as f64 + 4.0 * self.id as f64, width: 60.0, height: 4.0 })
+        }
+        fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+            none()
+        }
+        fn SetFocus(&self) -> Result<()> {
+            Ok(())
+        }
+        fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+            Ok(Part { window: self.window, id: 0 }.into())
+        }
+    }
+
+    impl IRawElementProviderFragmentRoot_Impl for Part_Impl {
+        fn ElementProviderFromPoint(&self, _: f64, _: f64) -> Result<IRawElementProviderFragment> {
+            none()
+        }
+        fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+            none()
+        }
+    }
+
+    impl IInvokeProvider_Impl for Part_Impl {
+        fn Invoke(&self) -> Result<()> {
+            say(format!("invoked {}", NAMES[self.id]));
+            Ok(())
+        }
+    }
+
+    pub extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_GETOBJECT && l.0 as i32 == UiaRootObjectId {
+            let p: IRawElementProviderSimple = Part { window: h.0 as isize, id: 0 }.into();
+            return unsafe { UiaReturnRawElementProvider(h, w, l, &p) };
+        }
+        unsafe { DefWindowProcW(h, m, w, l) }
     }
 }
 
@@ -178,6 +305,11 @@ fn main() -> Result<()> {
         if has("--fresh") { SetWindowLongW(h, GWL_EXSTYLE, WS_EX_APPWINDOW.0 as i32); }
         for i in 0..number("--many").unwrap_or(0) as i32 {
             child(h, w!("BUTTON"), &format!("Extra {i}"), 0, 1000 + i, 4 * (i % 90), 285 + i / 90 * 4, 4, 4);
+        }
+        if let Some(n) = number("--broken") {
+            broken::HOW.store(n, Relaxed);
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(broken::proc), hInstance: inst, lpszClassName: w!("deepdive_frame"), ..Default::default() });
+            child(h, w!("deepdive_frame"), "", 0, 140, 300, 262, 80, 30);
         }
         if has("--clock") { SetTimer(h, 3, 60, None); }
         if has("--video") { SetTimer(h, 4, 40, None); }

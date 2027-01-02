@@ -1,11 +1,12 @@
 //! Reads a window through UI Automation: one cross-process call per top-level window.
 
 use crate::win;
+use std::time::{Duration, Instant};
 use deepdive_types::{Can, Element, Rect, Role, ScreenError, WindowId};
 use windows::{
     core::{Interface, Result, BSTR, VARIANT},
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{E_FAIL, HWND, POINT, RECT},
         System::Com::*,
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
@@ -23,11 +24,19 @@ const PARAGRAPH: usize = 500;
 
 pub struct Uia {
     pub auto: IUIAutomation,
+    /// Only for tests: every window is read part by part.
+    pub parts: bool,
     seen: IUIAutomationCacheRequest,
     all: IUIAutomationCacheRequest,
     light: IUIAutomationCacheRequest,
     one: IUIAutomationCacheRequest,
+    /// What the three requests above keep, for reading a window part by part.
+    control: IUIAutomationCondition,
+    shown: IUIAutomationCondition,
 }
+
+/// How long a window may take that has to be read part by part.
+const PARTS: Duration = Duration::from_millis(2500);
 
 /// A control as it was read, with what is needed to use it.
 #[derive(Clone)]
@@ -56,6 +65,8 @@ pub struct Scan {
     pub running: bool,
     /// A web page is there but its contents have not arrived.
     pub hollow: bool,
+    /// Parts that gave no answer when the window had to be read part by part.
+    pub left_out: usize,
     texts: usize,
 }
 
@@ -107,6 +118,9 @@ impl Uia {
                 all: make(&PROPERTIES, TreeScope_Subtree, Some(&control), AutomationElementMode_Full)?,
                 light: make(&LIGHT, TreeScope_Subtree, Some(&shown), AutomationElementMode_None)?,
                 one: make(&PROPERTIES, TreeScope_Element, None, AutomationElementMode_Full)?,
+                control,
+                shown,
+                parts: false,
                 auto,
             })
         }
@@ -149,8 +163,15 @@ impl Uia {
             }
             let small = win::minimised(top);
             let request = if !keep { &self.light } else if hidden || small { &self.all } else { &self.seen };
-            let root = match unsafe { self.auto.ElementFromHandleBuildCache(top, request) } {
+            let place = Place { top, web: false, dialog, usable: win::enabled(top), any_size: small || hidden, keep };
+            let whole = if self.parts { Err(E_FAIL.into()) } else { unsafe { self.auto.ElementFromHandleBuildCache(top, request) } };
+            let root = match whole {
                 Ok(r) => r,
+                // One part that gives no answer spoils the whole question.
+                Err(e) if win::exists(top) && e.code().0 as u32 != UIA_E_TIMEOUT && self.in_parts(request, hidden || small, place, &mut out) => {
+                    deepdive_types::trace::log("look", format!("{} gave no answer as a whole ({:#010x}), so it was read in parts: {} controls, {} parts left out", win::describe(top).app, e.code().0, out.elements.len(), out.left_out));
+                    continue;
+                }
                 Err(_) if top != main => continue,
                 Err(_) if !win::exists(main) => return Err(ScreenError::Closed),
                 Err(e) => return Err(ScreenError::Failed(format!("the window could not be read ({:#010x})", e.code().0))),
@@ -158,7 +179,6 @@ impl Uia {
             if top == main {
                 out.running = number(&root, UIA_WindowWindowInteractionStatePropertyId) == Some(WindowInteractionState_Running.0);
             }
-            let place = Place { top, web: false, dialog, usable: win::enabled(top), any_size: small || hidden, keep };
             self.walk(&root, place, 0, &mut out);
         }
         let mut full = Fnv::new();
@@ -183,44 +203,131 @@ impl Uia {
         Ok(out)
     }
 
+    /// A window that does not answer for all of itself at once: each part is asked on its own, and those that fail are asked for
+    /// what is in them. False when nothing came of it.
+    fn in_parts(&self, request: &IUIAutomationCacheRequest, all: bool, place: Place, out: &mut Scan) -> bool {
+        let until = Instant::now() + PARTS;
+        let wanted = if all { &self.control } else { &self.shown };
+        let had = out.elements.len();
+        let ask = |h: HWND| unsafe { self.auto.ElementFromHandleBuildCache(h, &self.one).or_else(|_| self.auto.ElementFromHandle(h)) };
+        if let Ok(root) = ask(place.top) {
+            self.part(&root, request, wanted, place, 0, until, out);
+        }
+        if out.elements.len() > had {
+            return true;
+        }
+        // The frame says nothing, but what is in it may be windows of their own.
+        let mut read: Vec<HWND> = vec![];
+        for h in win::inside(place.top) {
+            if Instant::now() > until {
+                break;
+            }
+            if read.iter().any(|r| unsafe { IsChild(*r, h) }.as_bool()) {
+                continue;
+            }
+            let before = out.elements.len();
+            match unsafe { self.auto.ElementFromHandleBuildCache(h, request) } {
+                Ok(e) => self.visit(&e, place, 0, out),
+                Err(_) => {
+                    if let Ok(e) = ask(h) {
+                        self.part(&e, request, wanted, place, 0, until, out);
+                    }
+                }
+            }
+            if out.elements.len() > before {
+                read.push(h);
+            }
+        }
+        out.elements.len() > had
+    }
+
+    /// What is in `el`, one child after the other.
+    #[allow(clippy::too_many_arguments)]
+    fn part(&self, el: &IUIAutomationElement, request: &IUIAutomationCacheRequest, wanted: &IUIAutomationCondition, place: Place, depth: u32, until: Instant, out: &mut Scan) {
+        for c in self.children(el, wanted, until) {
+            if Instant::now() > until || out.elements.len() >= MOST + WEB_TEXT {
+                out.left_out += 1;
+                return;
+            }
+            match unsafe { c.BuildUpdatedCache(request) } {
+                Ok(full) => self.visit(&full, place, depth, out),
+                Err(_) if depth < DEEPEST => {
+                    out.left_out += 1;
+                    let inner = self.take(&c, place, out);
+                    self.part(&c, request, wanted, inner, depth + 1, until, out);
+                }
+                Err(_) => out.left_out += 1,
+            }
+        }
+    }
+
+    fn children(&self, el: &IUIAutomationElement, wanted: &IUIAutomationCondition, until: Instant) -> Vec<IUIAutomationElement> {
+        unsafe {
+            if let Ok(all) = el.FindAllBuildCache(TreeScope_Children, wanted, &self.one) {
+                return (0..all.Length().unwrap_or(0)).filter_map(|i| all.GetElement(i).ok()).collect();
+            }
+            // From one to the next, up to the one that fails.
+            let Ok(walker) = self.auto.CreateTreeWalker(wanted) else { return vec![] };
+            let (mut found, mut next) = (vec![], walker.GetFirstChildElementBuildCache(el, &self.one));
+            while let Ok(c) = next {
+                if found.len() >= MOST || Instant::now() > until {
+                    break;
+                }
+                next = walker.GetNextSiblingElementBuildCache(&c, &self.one);
+                found.push(c);
+            }
+            found
+        }
+    }
+
     fn walk(&self, el: &IUIAutomationElement, place: Place, depth: u32, out: &mut Scan) {
         let Ok(children) = (unsafe { el.GetCachedChildren() }) else { return };
         for i in 0..unsafe { children.Length() }.unwrap_or(0) {
             let Ok(c) = (unsafe { children.GetElement(i) }) else { continue };
-            let kind = unsafe { c.CachedControlType() }.unwrap_or_default();
-            // The arrows of a scroll bar are not worth a choice; scrolling has its own action.
-            if kind == UIA_ScrollBarControlTypeId {
-                continue;
+            self.visit(&c, place, depth, out);
+        }
+    }
+
+    /// One control with all that is in it, as it was read.
+    fn visit(&self, c: &IUIAutomationElement, place: Place, depth: u32, out: &mut Scan) {
+        // The arrows of a scroll bar are not worth a choice; scrolling has its own action.
+        if unsafe { c.CachedControlType() }.unwrap_or_default() == UIA_ScrollBarControlTypeId {
+            return;
+        }
+        let inner = self.take(c, place, out);
+        if inner.web && !place.web && unsafe { c.GetCachedChildren() }.and_then(|k| unsafe { k.Length() }).unwrap_or(0) == 0 {
+            out.hollow = true;
+        }
+        if depth < DEEPEST && out.elements.len() < MOST + WEB_TEXT {
+            self.walk(c, inner, depth + 1, out);
+        }
+    }
+
+    /// The control alone, and what is true for everything in it.
+    fn take(&self, c: &IUIAutomationElement, place: Place, out: &mut Scan) -> Place {
+        let kind = unsafe { c.CachedControlType() }.unwrap_or_default();
+        let mut inner = place;
+        inner.dialog |= yes(c, UIA_IsDialogPropertyId) == Some(true);
+        if kind == UIA_ProgressBarControlTypeId {
+            out.bars.extend(bar(c));
+        }
+        inner.web |= kind == UIA_DocumentControlTypeId && is_web(c);
+        if let Some(mut e) = if place.keep { read(c, &inner) } else { glance(c, &inner) } {
+            let text = e.role == Role::Text;
+            if text {
+                out.loading |= says_loading(&e.name);
             }
-            let mut inner = place;
-            inner.dialog |= yes(&c, UIA_IsDialogPropertyId) == Some(true);
-            if kind == UIA_ProgressBarControlTypeId {
-                out.bars.extend(bar(&c));
-            }
-            let page = kind == UIA_DocumentControlTypeId && is_web(&c);
-            inner.web |= page;
-            if page && unsafe { c.GetCachedChildren() }.and_then(|k| unsafe { k.Length() }).unwrap_or(0) == 0 {
-                out.hollow = true;
-            }
-            if let Some(mut e) = if place.keep { read(&c, &inner) } else { glance(&c, &inner) } {
-                let text = e.role == Role::Text;
-                if text {
-                    out.loading |= says_loading(&e.name);
+            let room = if text { out.texts < if inner.web { WEB_TEXT } else { MOST_TEXT } } else { out.elements.len() - out.texts < MOST };
+            if room {
+                out.texts += text as usize;
+                e.id = out.elements.len() as u32;
+                out.elements.push(e);
+                if place.keep {
+                    out.live.push(Live { el: c.clone(), top: place.top, web: inner.web, dialog: inner.dialog });
                 }
-                let room = if text { out.texts < if inner.web { WEB_TEXT } else { MOST_TEXT } } else { out.elements.len() - out.texts < MOST };
-                if room {
-                    out.texts += text as usize;
-                    e.id = out.elements.len() as u32;
-                    out.elements.push(e);
-                    if place.keep {
-                        out.live.push(Live { el: c.clone(), top: place.top, web: inner.web, dialog: inner.dialog });
-                    }
-                }
-            }
-            if depth < DEEPEST && out.elements.len() < MOST + WEB_TEXT {
-                self.walk(&c, inner, depth + 1, out);
             }
         }
+        inner
     }
 
     /// The same control as it is right now.
@@ -229,6 +336,16 @@ impl Uia {
         let place = Place { top: live.top, web: live.web, dialog: live.dialog, usable: true, any_size: true, keep: true };
         let e = read(&el, &place).ok_or(ScreenError::Stale)?;
         Ok((e, el))
+    }
+
+    /// The control at a place of the screen, when it belongs to this window.
+    pub fn under(&self, h: HWND, at: (i32, i32)) -> Option<Element> {
+        let there = unsafe { WindowFromPoint(POINT { x: at.0, y: at.1 }) };
+        if !win::belongs(unsafe { GetAncestor(there, GA_ROOT) }, h) {
+            return None;
+        }
+        let el = unsafe { self.auto.ElementFromPointBuildCache(POINT { x: at.0, y: at.1 }, &self.one) }.ok()?;
+        read(&el, &Place { top: HWND::default(), web: false, dialog: false, usable: true, any_size: true, keep: false })
     }
 
     pub fn focused(&self) -> Option<(Element, IUIAutomationElement)> {

@@ -1,7 +1,7 @@
 //! The llama-server and model that come with DeepDive. Started when first needed, kept for the next request, asleep
 //! (its memory given back) after a while without any, and gone when DeepDive is, however DeepDive ends.
 
-use crate::{http::Auth, keys::Secret, service::{small, Service}, Warm};
+use crate::{http::Auth, keys::Secret, service::{picks, Service}, Warm};
 use deepdive_types::{config::{Kind, Provider}, Choice, Message, Model, ModelError, Skills};
 use std::{
     net::{TcpListener, TcpStream},
@@ -86,6 +86,19 @@ fn job(child: &Child) -> windows::core::Result<HANDLE> {
     }
 }
 
+/// Room for what one request may hold, and how many are answered at once. A whole task needs a full page in one request.
+fn room(model: &str) -> [&'static str; 2] {
+    if picks(model) { ["16384", "2"] } else { ["8192", "4"] }
+}
+
+#[cfg(test)]
+#[test]
+fn a_model_that_plans_has_room_for_a_page() {
+    let each = |m: &str| room(m).map(|n| n.parse::<u32>().unwrap()).into_iter().reduce(|all, slots| all / slots).unwrap();
+    assert!(each("Qwen3.5-2B-Q4_K_M.gguf") >= 8192);
+    assert_eq!(room("Qwen3.5-0.8B-Q8_0.gguf"), ["8192", "4"], "the small one stays as light as it is");
+}
+
 impl Server {
     fn start(&self, layers: &str) -> Result<Running, ModelError> {
         let failed = |why: String| ModelError::NotRunning(format!("the model that comes with DeepDive could not be started: {why}"));
@@ -102,9 +115,10 @@ impl Server {
         for (name, _) in std::env::vars_os().filter(|(n, _)| n.to_string_lossy().to_uppercase().starts_with("LLAMA_")) {
             command.env_remove(name);
         }
+        let [context, slots] = room(&self.name());
         let mut child = command
             .arg("-m").arg(&self.model)
-            .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-ngl", layers, "-c", "8192", "-np", "4"])
+            .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-ngl", layers, "-c", context, "-np", slots])
             // Prompts already seen may stay in memory, but not up to the usual 8 GB of them.
             .args(["--cache-ram", "64", "--offline", "--no-ui", "--no-slots", "--sleep-idle-seconds", &idle.to_string()])
             .env("LLAMA_API_KEY", &key)
@@ -207,7 +221,7 @@ impl Model for Bundled {
     }
 
     fn skills(&self) -> Skills {
-        Skills { plans: !small(&self.0.name()), local: true, sees: false }
+        Skills { plans: picks(&self.0.name()), local: true, sees: false }
     }
 
     fn choose(&self, request: &str, window: &str, options: &[String]) -> Result<Choice, ModelError> {
@@ -224,5 +238,13 @@ impl Model for Bundled {
 
     fn chat(&self, messages: &[Message], max_tokens: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
         self.0.ready()?.chat(messages, max_tokens, piece)
+    }
+
+    fn guided(&self) -> bool {
+        true
+    }
+
+    fn chat_as(&self, messages: &[Message], max_tokens: u32, shape: &serde_json::Value, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.0.ready()?.chat_as(messages, max_tokens, shape, piece)
     }
 }

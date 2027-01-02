@@ -878,3 +878,63 @@ fn a_picture_of_one_window_and_never_of_a_password() {
     }
     assert_eq!(s.picture(0x7fff_1234), Err(ScreenError::Closed));
 }
+
+/// One part of a window that gives errors must not hide the others, nor what is in it.
+#[test]
+fn a_part_that_gives_errors_does_not_spoil_the_rest() {
+    for how in ["0", "1", "2", "3", "4", "5"] {
+        let w = Win::open(&["--broken", how]);
+        let mut s = WindowsScreen::new().unwrap();
+        let t = Instant::now();
+        let a = s.snapshot(w.id);
+        let took = t.elapsed();
+        let names: Vec<String> = a.as_ref().map(|a| a.elements.iter().filter(|e| ["First chat", "Send now", "Inside", "Deeper", "Save"].contains(&e.name.as_str())).map(|e| e.name.clone()).collect()).unwrap_or_default();
+        println!("{how}: {:?} after {took:?}, {names:?}", a.as_ref().map(|a| a.elements.len()));
+        let a = a.unwrap();
+        assert!(names.contains(&"Save".into()) && names.contains(&"First chat".into()) && took < Duration::from_millis(2000), "{how}: {names:?} {took:?}");
+        act(&mut s, &w, press(find(&a, Role::Button, "First chat"))).unwrap();
+        assert_eq!(w.said("invoked "), "First chat");
+        assert!(matches!(s.wait_ready(w.id, 3000, GO), Ready::Settled | Ready::StillChanging));
+    }
+}
+
+/// Reading part by part finds the same as asking for everything at once.
+#[test]
+fn in_parts_it_is_the_same_window() {
+    let w = Win::open(&["--broken", "0"]);
+    let (mut whole, mut parts) = (WindowsScreen::new().unwrap(), WindowsScreen::new().unwrap());
+    parts.only_in_parts();
+    let list = |s: &Snapshot| { let mut l: Vec<String> = s.elements.iter().map(|e| format!("{:?} {} {:?} {:?} {}", e.role, e.name, e.rect, e.can, e.password)).collect(); l.sort(); l };
+    let t = Instant::now();
+    let b = parts.snapshot(w.id).unwrap();
+    println!("in parts: {} controls in {:?}", b.elements.len(), t.elapsed());
+    assert_eq!(list(&whole.snapshot(w.id).unwrap()), list(&b));
+    act(&mut parts, &w, press(find(&b, Role::Button, "Deeper"))).unwrap();
+    assert_eq!(w.said("invoked "), "Deeper");
+    assert_eq!(parts.wait_ready(w.id, 3000, GO), Ready::Settled);
+}
+
+/// A place from a picture is pressed with the real mouse.
+#[test]
+#[ignore = "brings a window to the front"]
+fn a_place_in_a_picture_is_pressed() {
+    let mut w = Win::open(&["--fresh"]);
+    w.may_front = true;
+    let mut s = WindowsScreen::new().unwrap();
+    let save = physical(w.item(101)).centre();
+    let all = physical(w.h());
+    let (x, y) = (((save.0 - all.x) * 1000 / all.w) as u32, ((save.1 - all.y) * 1000 / all.h) as u32);
+    let at = Action::At { x, y, click: Click::Left };
+    assert!(matches!(s.act(w.id, &at, Way::Front), Err(ScreenError::Failed(_))), "never without a picture");
+    assert_eq!(s.picture(w.id), Err(ScreenError::Refused("the window shows a password field".into())));
+    unsafe { let _ = ShowWindow(w.item(109), SW_HIDE); }
+    s.picture(w.id).unwrap();
+    assert_eq!(s.act(w.id, &at, Way::Background), Err(ScreenError::NeedsFront));
+    s.act(w.id, &at, Way::Front).unwrap();
+    assert_eq!(w.said("save "), "1");
+    // What stands there now is something else.
+    s.picture(w.id).unwrap();
+    unsafe { let _ = ShowWindow(w.item(101), SW_HIDE); }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.act(w.id, &at, Way::Front), Err(ScreenError::Stale));
+}

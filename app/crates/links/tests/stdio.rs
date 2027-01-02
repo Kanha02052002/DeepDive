@@ -229,7 +229,7 @@ fn cancel_ping_and_end(app: &fake::Fake) {
     wait(5);
 }
 
-fn openjarvis(_: &fake::Fake) {
+fn openjarvis(app: &fake::Fake) {
     // As mcp/client.py of OpenJarvis sends it.
     let mut s = Server::start(true);
     let r = s.ask(json!(1), "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "openjarvis", "version": "0.1.0"}}));
@@ -237,6 +237,12 @@ fn openjarvis(_: &fake::Fake) {
     s.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#);
     s.ask(json!(2), "tools/list", json!({}));
     s.send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_task","arguments":{"request":"slow jarvis"}}}"#);
+    // Asked before that job has arrived, OpenJarvis would be the one that is busy, and the job the one refused.
+    let until = Instant::now() + Duration::from_secs(5);
+    while !app.got.lock().unwrap().iter().any(|c| matches!(c, Command::Run { request, .. } if request == "slow jarvis")) {
+        assert!(Instant::now() < until, "the job never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let ask = || deepdive_links::jarvis::open("http://127.0.0.1:9", "", false).choose("a", "b", &["c".into()]).unwrap_err().to_string();
     let until = Instant::now() + Duration::from_secs(5);
     while !ask().contains("itself") {

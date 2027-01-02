@@ -596,3 +596,424 @@ fn a_skill_never_allows_more() {
     let rules = s.rules();
     assert!(!rules[1].contains(r#"{"do":"open""#) && rules[2].contains(r#"{"do":"open""#) && rules[2].contains(RESEARCH));
 }
+
+// ---- a model on this computer, which only picks ------------------------------------------------------------------
+
+/// Answers from a list. "press X" and the like become the first choice of that step which has X in it, and it panics when there
+/// is none: what is not offered cannot be picked.
+struct Picks {
+    lines: Mutex<VecDeque<String>>,
+    /// For every question: what was shown, and the schema.
+    seen: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+impl Model for Picks {
+    fn label(&self) -> String {
+        "picks".into()
+    }
+    fn skills(&self) -> Skills {
+        Skills { plans: true, local: true, sees: false }
+    }
+    fn choose(&self, _: &str, _: &str, _: &[String]) -> Result<Choice, ModelError> {
+        Err(ModelError::Failed("only picks".into()))
+    }
+    fn chat(&self, messages: &[Message], _: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.seen.lock().unwrap().push((messages.last().unwrap().content.clone(), serde_json::Value::Null));
+        let line = self.lines.lock().unwrap().pop_front().ok_or(ModelError::Failed("the script is over".into()))?;
+        piece(&line);
+        Ok(line)
+    }
+    fn guided(&self) -> bool {
+        true
+    }
+    fn chat_as(&self, messages: &[Message], _: u32, shape: &serde_json::Value, _: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.seen.lock().unwrap().push((messages.last().unwrap().content.clone(), shape.clone()));
+        let line = self.lines.lock().unwrap().pop_front().ok_or(ModelError::Failed("the script is over".into()))?;
+        // A question about the window has no steps, only an answer.
+        if shape["properties"].get("title").is_some() {
+            return Ok(serde_json::json!({"text": line, "title": "Login"}).to_string());
+        }
+        if shape.get("anyOf").is_none() {
+            return Ok(serde_json::json!({"about": "It says so.", "say": line}).to_string());
+        }
+        let (what, rest) = line.split_once(' ').unwrap();
+        let step = shape["anyOf"].as_array().unwrap().iter().map(|b| &b["properties"]).find(|p| p["do"]["const"] == what).unwrap_or_else(|| panic!("{what} is not offered: {shape}"));
+        let mut out = serde_json::json!({"about": "It fits.", "do": what});
+        if let Some(all) = step["on"]["enum"].as_array() {
+            out["on"] = all.iter().find(|o| o.as_str().unwrap().contains(rest)).unwrap_or_else(|| panic!("{rest} is not in {all:?}")).clone();
+            if step.get("text").is_some() {
+                out["text"] = "hello".into();
+            }
+        } else if step.get("text").is_some() {
+            out["text"] = rest.into();
+        } else {
+            out["say"] = rest.into();
+        }
+        Ok(out.to_string())
+    }
+}
+
+fn picks(pages: &str, open: &[&str], lines: &[&str]) -> (Room, Arc<Picks>) {
+    let m = Arc::new(Picks { lines: Mutex::new(lines.iter().map(|l| l.to_string()).collect()), seen: Mutex::default() });
+    (Room::new(pages, open, Some(m.clone())), m)
+}
+
+const BAY: &str = "
+# start | chrome | New tab
+bar: Address and search bar
+# results | chrome | Seal Bay - Google Search | google.com/search ~seal
+link: Seal Bay - Official site -> gone
+link: Seal Bay - Visitor guide -> guide
+# gone | chrome | 404
+text: This page does not exist.
+# guide | chrome | Seal Bay - Visitor guide
+text: A day ticket for Seal Bay costs 18 euros.
+";
+
+#[test]
+fn a_model_on_this_computer_picks_from_what_there_is() {
+    let (r, m) = picks(BAY, &["start"], &["search Seal Bay", "press Visitor guide", "done A day ticket costs 18 euros."]);
+    let told = r.run("find out what a day ticket for Seal Bay costs");
+    assert!(told.ok && told.reply == "A day ticket costs 18 euros." && told.asked.is_empty(), "{told:#?}");
+    assert!(m.seen.lock().unwrap().iter().all(|s| s.1["anyOf"].is_array()), "every step is held to a schema");
+}
+
+#[test]
+fn a_dead_end_is_not_offered_twice() {
+    let (r, m) = picks(BAY, &["start"], &["search Seal Bay", "press Official site", "search Seal Bay ticket", "press Visitor guide", "done A day ticket costs 18 euros."]);
+    let told = r.run("find out what a day ticket for Seal Bay costs");
+    assert!(told.ok, "{told:#?}");
+    let seen = m.seen.lock().unwrap();
+    assert!(seen[1].1.to_string().contains("Official site") && !seen[3].1.to_string().contains("Official site"), "{}", seen[3].1);
+}
+
+#[test]
+fn a_search_that_says_too_much_is_cut_and_not_asked_about() {
+    let (r, _) = picks(BAY, &["start"], &["search Seal Bay ticket for Anna from the inbox", "press Visitor guide", "done A day ticket costs 18 euros."]);
+    let told = r.run("find out what a day ticket for Seal Bay costs");
+    assert!(told.ok && told.asked.is_empty(), "{told:#?}");
+    assert!(!r.did()[0].contains("Anna") && !r.did()[0].contains("inbox") && r.did()[0].contains("Seal") | r.did()[0].contains("seal"), "{:?}", r.did());
+}
+
+#[test]
+fn a_page_is_asked_whether_something_is_open_and_not_the_computer() {
+    let (r, _) = picks("# museum | chrome | City Museum\ntext: Closed on Mondays.", &["museum"], &["done No, it is closed on Mondays."]);
+    let told = r.run("find out on this page whether the museum is open on Mondays");
+    assert!(told.ok && told.reply == "No, it is closed on Mondays.", "{told:#?}");
+}
+
+#[test]
+fn a_question_about_what_the_window_shows_is_answered_from_it() {
+    let page = "# mail | outlook | Lunch on Thursday - Mail\ntext: Shall we have lunch at the Olive Garden? Priya";
+    let (r, m) = picks(page, &["mail"], &["At the Olive Garden.", "Lima."]);
+    assert_eq!(r.run("where does Priya want to have lunch?").reply, "At the Olive Garden.");
+    assert!(m.seen.lock().unwrap()[0].0.contains("Olive Garden"), "the window is looked at");
+    assert!(m.seen.lock().unwrap()[0].1["properties"]["say"].is_object(), "the answer is held to a schema");
+    assert_eq!(r.run("what is the capital of Peru?").reply, "Lima.");
+    assert!(!m.seen.lock().unwrap()[1].0.contains("Shall we have lunch"), "nothing of the window is sent when the question is not about it");
+}
+
+#[test]
+fn what_was_typed_is_seen_in_the_field() {
+    let page = "# new | outlook | New message - Mail\nfield: To\nfield: Message";
+    let (r, m) = picks(page, &["new"], &["type Message", "done It is written."]);
+    let told = r.run("find the message field and write hello in it");
+    assert!(told.ok, "{told:#?}");
+    assert!(m.seen.lock().unwrap()[1].0.contains("has text"), "{}", m.seen.lock().unwrap()[1].0);
+    assert!(!told.notes.iter().any(|n| n.contains("nothing visible changed")), "{told:#?}");
+}
+
+#[test]
+fn what_an_earlier_window_said_is_still_known() {
+    let pages = "# mail | outlook | Lunch - Mail\ntext: Lunch at the Olive Garden at 1 pm?\nbutton: Reply -> new\n# new | outlook | New message - Mail\nfield: Message";
+    let (r, m) = picks(pages, &["mail"], &["press Reply", "type Message", "done I wrote that 1 pm is fine."]);
+    let told = r.run_as("find out when the lunch is and write in a reply that it is fine", From::Person, true, Duration::from_secs(30));
+    assert!(told.ok, "{told:#?}");
+    let seen = m.seen.lock().unwrap();
+    assert!(!seen[0].0.contains("Seen before"), "nothing was left yet: {}", seen[0].0);
+    assert!(seen[1].0.contains("Seen before") && seen[1].0.contains("Olive Garden at 1 pm"), "{}", seen[1].0);
+    assert!(!seen[2].1.to_string().contains("1. Message"), "the field is written in already: {}", seen[2].1);
+}
+
+#[test]
+fn the_same_search_is_not_offered_again() {
+    let none = "# start | chrome | New tab\nbar: Address\n# none | chrome | Google Search | google.com/search\ntext: Nothing was found.";
+    let (r, m) = picks(none, &["start"], &["search Seal Bay", "search bay seal", "done I found nothing about it on the web."]);
+    let told = r.run("find out what Seal Bay is");
+    assert!(told.ok, "{told:#?}");
+    assert_eq!(r.did().len(), 1, "{:?}", r.did());
+    let seen = m.seen.lock().unwrap();
+    assert!(seen[1].1.to_string().contains("\"search\"") && !seen[2].1.to_string().contains("\"search\""), "{}", seen[2].1);
+}
+
+#[test]
+fn what_the_person_forbade_is_not_done_even_with_a_yes() {
+    let page = "# new | outlook | New message - Mail\nfield: Message\nbutton: Send\nbutton: Attach";
+    let request = "find the message field and write hello in it, but do not send it";
+    // A small model is not offered it, and a large one that asks for it does not get it.
+    let (r, m) = picks(page, &["new"], &["type Message", "done It is written."]);
+    assert!(r.run_as(request, From::Person, true, Duration::from_secs(30)).ok);
+    let shape = m.seen.lock().unwrap()[0].1.to_string();
+    assert!(shape.contains("Attach") && !shape.contains("Send"), "{shape}");
+    let (r, _) = room(page, &["new"], Script::new(&["press Send", r#"{"do":"keys","keys":"ctrl+enter"}"#, &done("I left the message as it was.")]));
+    r.run_as(request, From::Person, true, Duration::from_secs(30));
+    assert!(r.did().is_empty(), "{:?}", r.did());
+}
+
+// ---- a message to someone ----------------------------------------------------------------------------------------
+
+const CHATS: &str = "
+# chats | WhatsApp | WhatsApp | home
+field: Search or start a new chat
+item: Anna Berg 21:40 See you tomorrow -> anna
+item: Football 20:15 Who is in
+# anna | WhatsApp | WhatsApp
+text: Anna Berg
+text: online
+field: Type a message to Anna Berg
+button: Send -> sent
+# sent | WhatsApp | WhatsApp
+text: Anna Berg
+text: Good night 22:01
+field: Type a message to Anna Berg
+# start | notepad | Untitled - Notepad
+field: Text editor
+";
+
+const MESSAGE: &str = "open whatsapp and send a message to Anna for a good night";
+const TYPES: &str = r#"{"do":"type","control":1,"name":"Type a message to Anna Berg","text":"Good night"}"#;
+
+fn whatsapp(script: &[&str]) -> (Room, Arc<Script>) {
+    let (r, s) = room(CHATS, &["start"], Script::new(script));
+    r.desk.with(|w| w.apps.push("WhatsApp".into()));
+    (r, s)
+}
+
+#[test]
+fn a_message_is_a_task_for_the_model_and_no_name_of_a_file() {
+    let open = r#"{"do":"open","app":"WhatsApp"}"#;
+    let say = done("I sent Good night to Anna on WhatsApp.");
+    let (r, s) = whatsapp(&[open, "press Anna Berg", TYPES, "press Send", &say]);
+    let told = r.run_as(MESSAGE, From::Person, true, Duration::from_secs(60));
+    assert!(told.ok && s.left() == 0, "{told:#?}");
+    assert_eq!(r.did(), ["launch WhatsApp", "press Anna Berg 21:40 See you tomorrow", "type Good night in Type a message to Anna Berg", "press Send"]);
+    assert!(!told.notes.iter().any(|n| n.contains("Looking for") || n.contains("No installed app")), "{told:#?}");
+    let last = told.asked.last().unwrap();
+    assert!(told.asked.len() == 1 && last.contains("Send") && last.contains("\"Good night\"") && last.contains("Anna Berg"), "the question says what goes to whom: {told:#?}");
+    assert!(s.rules()[0].contains("This one probably fits: send-a-message"));
+}
+
+#[test]
+fn a_message_is_not_sent_without_a_yes() {
+    let (r, _) = whatsapp(&[r#"{"do":"open","app":"WhatsApp"}"#, "press Anna Berg", TYPES, "press Send", &done("I sent it.")]);
+    let told = r.run(MESSAGE);
+    assert!(!told.ok && !r.opened().contains(&"sent".to_string()) && !r.did().contains(&"press Send".to_string()) && told.reply.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_message_that_was_only_typed_is_not_called_sent() {
+    let (r, s) = whatsapp(&[r#"{"do":"open","app":"WhatsApp"}"#, "press Anna Berg", TYPES, &done("I sent it to Anna."), "press Send", &done("Anna has your good night now.")]);
+    let told = r.run_as(MESSAGE, From::Person, true, Duration::from_secs(60));
+    assert!(told.ok && s.left() == 0 && told.reply == "Anna has your good night now." && r.opened().contains(&"sent".to_string()), "{told:#?}");
+}
+
+#[test]
+fn other_words_after_the_name_of_an_app_are_no_file() {
+    let (r, s) = whatsapp(&[r#"{"do":"open","app":"WhatsApp"}"#, &done("WhatsApp is open, with your chats in front.")]);
+    let told = r.run("open whatsapp so that I can chat with Anna");
+    assert!(told.ok && s.left() == 0 && !told.notes.iter().any(|n| n.contains("Looking for")), "{told:#?}");
+}
+
+#[test]
+fn without_a_model_the_app_is_opened_and_the_rest_is_said() {
+    let r = Room::new(CHATS, &["start"], None);
+    r.desk.with(|w| w.apps.push("WhatsApp".into()));
+    let told = r.run(MESSAGE);
+    assert_eq!(r.did(), ["launch WhatsApp"]);
+    assert!(!told.ok && told.asked.is_empty() && told.notes.iter().any(|n| n.contains("I only did \"open whatsapp\", not \"send a message to Anna")), "{told:#?}");
+}
+
+// ---- a window that does not tell what is in it -------------------------------------------------------------------
+
+const SILENT: &str = "
+# chats | WhatsApp.Root | WhatsApp | home
+silent
+spot 120 280 -> anna
+# anna | WhatsApp.Root | WhatsApp
+silent
+spot 960 950 -> sent
+# sent | WhatsApp.Root | WhatsApp
+silent
+# start | notepad | Untitled - Notepad
+field: Text editor
+";
+const FIELD: &str = r#"{"do":"point","x":500,"y":950,"name":"Type a message"}"#;
+const CHAT: &str = r#"{"do":"point","x":121,"y":283,"name":"Anna Berg","why":"This is the chat with Anna."}"#;
+const WRITE: &str = r#"{"do":"write","text":"Good night"}"#;
+const SEND: &str = r#"{"do":"point","x":962,"y":949,"name":"Send"}"#;
+
+fn silent(script: &[&str]) -> (Room, Arc<Script>) {
+    let (r, s) = room(SILENT, &["chats", "start"], Script { sees: true, ..Script::new(script) });
+    r.desk.with(|w| w.apps.push("WhatsApp".into()));
+    (r, s)
+}
+
+#[test]
+fn a_window_that_gives_no_answer_is_used_by_its_picture() {
+    let say = done("I sent Good night to Anna on WhatsApp.");
+    let (r, s) = silent(&[CHAT, FIELD, WRITE, SEND, &say]);
+    let told = r.run_as("message Anna on WhatsApp saying good night", From::Person, true, Duration::from_secs(60));
+    assert!(told.ok && s.left() == 0 && told.reply.starts_with("I sent"), "{told:#?}");
+    assert_eq!(r.did(), ["at 121 283", "at 500 950", "type Good night in the focus", "at 962 949"]);
+    assert_eq!(r.opened(), ["anna", "sent"]);
+    // Going by a picture is asked about once, and sending every time, with what goes out. Typing the person's own words is not.
+    assert!(told.asked.len() == 2 && told.asked[0].contains("Anna Berg") && told.asked[0].contains("picture") && told.asked[1].contains("Send") && told.asked[1].contains("\"Good night\""), "{told:#?}");
+    assert_eq!(s.pictures(), [true; 5], "a new picture after every step");
+    assert!(s.prompts()[2].contains("nothing at all has changed in the picture"), "the field was pressed and looks the same");
+    assert!(s.rules()[0].contains("\"do\":\"point\"") && !s.rules()[0].contains("\"do\":\"press\"") && s.prompts()[0].contains("cannot be read"));
+}
+
+#[test]
+fn a_no_to_a_place_in_a_picture_does_nothing() {
+    let (r, _) = silent(&[CHAT, WRITE, SEND, &done("I sent it.")]);
+    let told = r.run("message Anna on WhatsApp saying good night");
+    assert!(!told.ok && r.did().is_empty() && told.asked.len() == 1, "{told:#?}");
+}
+
+#[test]
+fn a_picture_that_may_show_a_password_is_asked_about_once() {
+    for yes in [true, false] {
+        let (r, s) = silent(&[CHAT, &done("The chat with Anna is open, and I could not send anything yet.")]);
+        r.desk.with(|w| w.unchecked = true);
+        let told = r.run_as("message Anna on WhatsApp saying good night", From::Person, yes, Duration::from_secs(60));
+        assert!(told.asked[0].starts_with("Show the model a picture of WhatsApp.Root?") && told.asked[0].contains("password"), "{told:#?}");
+        assert_eq!((told.ok, told.asked.len(), s.pictures().len()), if yes { (true, 2, 2) } else { (false, 1, 0) }, "{told:#?}");
+    }
+}
+
+#[test]
+fn a_model_without_eyes_says_what_is_missing() {
+    let (r, s) = room(SILENT, &["chats"], Script::new(&[CHAT]));
+    let told = r.run("message Anna on WhatsApp saying good night");
+    assert!(!told.ok && s.pictures().is_empty() && told.notes.iter().any(|n| n.contains("could not be read")), "{told:#?}");
+}
+
+#[test]
+fn places_are_only_for_windows_that_cannot_be_read() {
+    let (r, s) = room(CHATS, &["chats"], Script { sees: true, ..Script::new(&[r#"{"do":"look"}"#, SEND, "press Anna Berg", &done("The chat with Anna is open, but nothing was sent.")]) });
+    let told = r.run("message Anna on WhatsApp saying good night");
+    assert!(told.ok && r.did() == ["press Anna Berg 21:40 See you tomorrow"] && s.left() == 0, "{told:#?}");
+}
+
+/// The model may name a place wrongly. What the window says about it counts.
+#[test]
+fn a_place_that_is_something_else_is_asked_about() {
+    let desk = SILENT.replace("spot 960 950 -> sent", "spot 960 950 -> sent\nspot 500 950 -> anna is Delete chat");
+    let (r, _) = room(&desk, &["anna", "start"], Script { sees: true, ..Script::new(&[r#"{"do":"point","x":700,"y":300,"name":"Anna Berg"}"#, FIELD]) });
+    let told = r.run_as("message Anna on WhatsApp saying good night", From::Person, true, Duration::from_secs(60));
+    assert!(told.asked.len() >= 2 && told.asked[1].contains("Delete chat"), "{told:#?}");
+}
+
+#[test]
+fn typing_without_knowing_where_is_asked_about() {
+    for yes in [true, false] {
+        let (r, _) = room(SILENT, &["anna", "start"], Script { sees: true, ..Script::new(&[WRITE, &done("It is written, but I did not send it.")]) });
+        r.desk.with(|w| w.lost = true);
+        let told = r.run_as("message Anna on WhatsApp saying good night", From::Person, yes, Duration::from_secs(60));
+        assert!(told.asked.len() == 1 && told.asked[0].contains("all the same?") && told.asked[0].contains("Good night"), "{told:#?}");
+        assert_eq!(r.did(), if yes { vec!["blind Good night"] } else { vec![] }, "{told:#?}");
+    }
+}
+
+#[test]
+fn what_the_person_forbade_is_not_done_by_picture_either() {
+    let (r, _) = silent(&[CHAT, FIELD, WRITE, SEND, r#"{"do":"keys","keys":"enter"}"#, &done("Good night is written to Anna, and it was not sent.")]);
+    let told = r.run_as("message Anna on WhatsApp saying good night, but do not send it", From::Person, true, Duration::from_secs(60));
+    assert_eq!(r.did(), ["at 121 283", "at 500 950", "type Good night in the focus"], "{told:#?}");
+    assert_eq!(r.opened(), ["anna"]);
+}
+
+#[test]
+fn who_only_asks_gets_no_switch_moved() {
+    let page = "# radio | SystemSettings | Settings\ntext: Discoverable as MY-PC\nswitch: Bluetooth\nbutton: Devices";
+    let request = "find out on this page whether bluetooth is on";
+    let (r, m) = picks(page, &["radio"], &["done Yes, Bluetooth is switched on."]);
+    assert!(r.run_as(request, From::Person, true, Duration::from_secs(30)).ok);
+    let (said, shape) = m.seen.lock().unwrap()[0].clone();
+    assert!(said.contains("Bluetooth (button, on)") && !shape.to_string().contains("Bluetooth") && shape.to_string().contains("Devices"), "{said} {shape}");
+    // A larger model is not offered less, but it does not get it either, not even with a yes.
+    let (r, _) = room(page, &["radio"], Script::new(&["press Bluetooth", &done("Bluetooth is switched on.")]));
+    let told = r.run_as(request, From::Person, true, Duration::from_secs(30));
+    assert!(told.ok && r.did().is_empty() && told.asked.is_empty(), "{told:#?} {:?}", r.did());
+    // Who wants it moved gets it moved.
+    let (r, _) = picks(page, &["radio"], &["press Bluetooth", "done It is off now."]);
+    r.run_as("find the bluetooth switch on this page and turn it off", From::Person, true, Duration::from_secs(30));
+    assert_eq!(r.did(), ["press Bluetooth"]);
+}
+
+const DESK: &str = "
+# term | WindowsTerminal | Windows PowerShell
+button: System
+text: cargo build of a private thing
+# gmail | chrome | Inbox - Gmail | mail.google.com
+text: Anna wrote: see you at 8
+# draft | chrome | New message - Gmail | mail.google.com/mail/?view=cm
+field: Subject
+button: Send
+";
+
+#[test]
+fn a_mail_is_drafted_from_a_terminal_and_not_sent() {
+    let (r, m) = picks(DESK, &["term"], &["hello"]);
+    let told = r.run_as("open gamil in chrome and draft a mail to anna@example.com to ask for approval of the login", From::Person, true, Duration::from_secs(30));
+    assert!(told.ok, "{told:#?}");
+    let seen = m.seen.lock().unwrap();
+    assert!(!seen[0].1.to_string().contains("System") && !seen[0].0.contains("private thing"), "writing a mail needs nothing from the screen: {seen:#?}");
+    let did = r.did();
+    assert!(did.len() == 1 && did[0].starts_with("go https://mail.google.com/mail/?view=cm") && did[0].contains("to=anna%40example.com") && did[0].contains("body=hello") && did[0].ends_with(" in chrome"), "{did:?}");
+    assert!(told.asked.len() == 1 && told.asked[0].contains("anna@example.com"), "what goes into the address is shown first: {told:#?}");
+    assert!(seen.len() == 1 && told.reply.contains("anna@example.com") && told.reply.contains("not been sent"), "a draft was wanted, so there is nothing left to ask: {told:#?}");
+}
+
+#[test]
+fn a_known_website_can_be_gone_to_even_when_it_is_misspelt() {
+    let (r, m) = picks(DESK, &["term"], &["visit Gmail", "done Anna wrote last: see you at 8."]);
+    let told = r.run("find out in my gamil who wrote last");
+    assert!(told.ok && told.asked.is_empty() && r.did() == ["go https://mail.google.com/"], "{told:#?} {:?} {:?}", r.did(), m.seen.lock().unwrap());
+}
+
+#[test]
+fn no_model_is_offered_what_is_in_a_terminal() {
+    let (r, s) = room(DESK, &["term"], Script::new(&[r#"{"do":"visit","address":"gmail.com"}"#, &done("Anna wrote last: see you at 8.")]));
+    let told = r.run_as("find out in my gamil who wrote last", From::Person, true, Duration::from_secs(30));
+    assert!(told.ok && !s.prompts()[0].contains("System"), "{told:#?} {}", s.prompts()[0]);
+}
+
+const MAIL: &str = r#"{"title":"Login","text":"Hi, could you approve my login? Thank you!"}"#;
+
+#[test]
+fn any_model_writes_the_mail_and_never_sees_the_screen_for_it() {
+    // What a service that takes another model every time really gave.
+    let (r, s) = room(DESK, &["gmail", "term"], Script::new(&["Safety: Safe\nCategories: None", MAIL]));
+    let told = r.run_as("open gmail in chrome and draft a mail to anna@example.com to ask for approval of the login", From::Person, true, Duration::from_secs(30));
+    assert!(told.ok && told.asked.len() == 1 && told.reply.contains("not been sent"), "{told:#?}");
+    assert!(r.did().len() == 1 && r.did()[0].contains("su=Login&body=Hi%2C%20could"), "{:?}", r.did());
+    assert!(s.seen.lock().unwrap().iter().flatten().all(|m| !m.content.contains("see you at 8") && !m.content.contains("private thing")), "nothing of the screen was sent");
+    // A no means that nothing is opened.
+    let (r, _) = room(DESK, &["gmail"], Script::new(&[MAIL]));
+    let told = r.run("draft a mail to anna@example.com to ask for approval of the login");
+    assert!(!told.ok && r.did().is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_mail_that_is_to_go_out_is_still_asked_about() {
+    let (r, _) = room(DESK, &["gmail"], Script::new(&[MAIL, "press Send", &done("I sent the mail to Anna.")]));
+    let told = r.run_as("send a mail to anna@example.com to ask for approval of the login", From::Person, true, Duration::from_secs(30));
+    assert!(told.ok && told.asked.len() == 2 && told.asked[1].contains("Send") && r.did().last().unwrap() == "press Send", "{told:#?} {:?}", r.did());
+}
+
+#[test]
+fn answers_that_are_no_answers_do_not_end_the_job_at_once() {
+    let (r, _) = room(DESK, &["gmail"], Script::new(&["Safety: Safe", "{\"do\":\"jump\"}", "Safety: Safe", "{\"do\":\"fly\"}", &done("Anna wrote last: see you at 8.")]));
+    assert!(r.run("find out in this window who wrote last").ok);
+}

@@ -9,6 +9,15 @@ pub enum Icon {
     Mic, App, Tick, Close, Clock, Chip, Wave, Screen, Keyboard, Link, Down, Up,
 }
 
+/// The icons that stand beside the send button, in the same dots as its arrow: 7 by 9, a number for each row.
+pub fn dots(i: Icon) -> Option<[u8; 9]> {
+    match i {
+        Icon::Mic => Some([0b0011100, 0b0011100, 0b0011100, 0b1011101, 0b1011101, 0b1000001, 0b0111110, 0b0001000, 0b0011100]),
+        Icon::Close => Some([0, 0b1000001, 0b1100011, 0b0110110, 0b0011100, 0b0110110, 0b1100011, 0b1000001, 0]),
+        _ => None,
+    }
+}
+
 fn strokes(i: Icon) -> &'static str {
     match i {
         Icon::Mic => "r 5.5 1.5 5 8 2.5 b 3 7.5 3 14.2 13 14.2 13 7.5 l 8 12.5 8 14.5",

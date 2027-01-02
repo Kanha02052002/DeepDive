@@ -1,19 +1,21 @@
 //! Windows' own text field in DeepDive's colours. Using the real one keeps spelling, input methods, the clipboard and
 //! screen readers working.
 
+use crate::cursor::{self, Block};
 use crate::shell::{own_input, pump, push, In};
 use crate::text::{Font, Text};
 use crate::theme::{Role, Theme};
 use crate::win::{instance, wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices, Name_Property_GUID};
-use windows::Win32::UI::Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS, EM_SETPASSWORDCHAR, EM_SETSEL};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP};
+use windows::Win32::UI::Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_POSFROMCHAR, EM_SCROLLCARET, EM_REPLACESEL, EM_SETMARGINS, EM_SETPASSWORDCHAR, EM_SETSEL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 struct One {
@@ -22,18 +24,37 @@ struct One {
     font: HFONT,
     /// Up and Down go to the list below it.
     arrows: bool,
+    /// It has the keyboard.
+    focused: bool,
+    /// The height of a line of its font.
+    line: i32,
+    block: Block,
+    /// When the block last moved; nothing while it rests.
+    ticked: Option<Instant>,
+    /// What the block covered when it was last drawn.
+    drawn: Option<(i32, i32, i32, i32)>,
 }
+
+/// The timer that moves the block.
+const MOVES: usize = 0xB10C;
 
 struct Look {
     brush: HBRUSH,
     back: COLORREF,
     text: COLORREF,
     soft: COLORREF,
+    block: COLORREF,
 }
 
 thread_local! {
     static ALL: RefCell<HashMap<isize, One>> = RefCell::default();
     static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+    static MOTION: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether the cursor may move and wave.
+pub fn set_motion(on: bool) {
+    MOTION.set(on);
 }
 
 pub fn colorref(c: [u8; 3]) -> COLORREF {
@@ -46,7 +67,7 @@ pub fn set_theme(t: &Theme) {
         if let Some(l) = l {
             let _ = DeleteObject(l.brush);
         }
-        *l = Some(Look { brush: CreateSolidBrush(back), back, text, soft });
+        *l = Some(Look { brush: CreateSolidBrush(back), back, text, soft, block: colorref(t.mark()) });
     });
     // Those already open would keep the old colours until something is typed.
     ALL.with_borrow(|a| a.keys().for_each(|h| unsafe {
@@ -92,12 +113,120 @@ pub fn make(parent: HWND, hint: &str, name: &str, kind: Kind) -> windows::core::
         }
         let before = SetWindowLongPtrW(h, GWLP_WNDPROC, proc as *const () as isize);
         let before = std::mem::transmute::<isize, WNDPROC>(before);
-        ALL.with_borrow_mut(|a| a.insert(h.0 as isize, One { before, hint: hint.encode_utf16().collect(), font: HFONT::default(), arrows: false }));
+        ALL.with_borrow_mut(|a| a.insert(h.0 as isize, One { before, hint: hint.encode_utf16().collect(), font: HFONT::default(), arrows: false, focused: false, line: 16, block: Block::default(), ticked: None, drawn: None }));
         if let Ok(p) = CoCreateInstance::<_, IAccPropServices>(&CAccPropServices, None, CLSCTX_INPROC_SERVER) {
             let _ = p.SetHwndPropStr(h, OBJID_CLIENT.0 as u32, 0, Name_Property_GUID, PCWSTR(wide(name).as_ptr()));
         }
         Ok(h)
     }
+}
+
+fn with_font<T>(h: HWND, f: HFONT, what: impl FnOnce(HDC) -> T) -> T {
+    unsafe {
+        let dc = GetDC(h);
+        let was = SelectObject(dc, f);
+        let out = what(dc);
+        SelectObject(dc, was);
+        ReleaseDC(h, dc);
+        out
+    }
+}
+
+/// Where the cursor belongs, and whether a letter stands there: right after the letter before it. Windows says something else at the end of a full line.
+fn caret(h: HWND, font: HFONT) -> (i32, i32, bool) {
+    unsafe {
+        let len = GetWindowTextLengthW(h).max(0) as usize;
+        if len == 0 {
+            return (0, 0, false);
+        }
+        let place = |i: usize| match SendMessageW(h, EM_POSFROMCHAR, WPARAM(i), LPARAM(0)).0 {
+            -1 => None,
+            p => Some(((p & 0xFFFF) as i16 as i32, (p >> 16 & 0xFFFF) as i16 as i32)),
+        };
+        let mut units = vec![0u16; len + 1];
+        let n = GetWindowTextW(h, &mut units) as usize;
+        let after = |i: usize| {
+            if i < n {
+                return place(i);
+            }
+            // Of the last letter, which may take two units, only the beginning is known.
+            let from = if n > 1 && (0xDC00..0xE000).contains(&units[n - 1]) { n - 2 } else { n - 1 };
+            let (x, y) = place(from)?;
+            let secret = SendMessageW(h, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0 as u16;
+            let last = if secret != 0 { vec![secret] } else { units[from..n].to_vec() };
+            let wide = with_font(h, font, |dc| {
+                let mut s = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &last, &mut s);
+                s.cx
+            });
+            Some((x + wide, y))
+        };
+        let (mut from, mut to) = (0u32, 0u32);
+        SendMessageW(h, EM_GETSEL, WPARAM(&mut from as *mut u32 as usize), LPARAM(&mut to as *mut u32 as isize));
+        let (a, b) = (after(from as usize), after(to as usize));
+        wipe(&mut units);
+        let mut now = POINT::default();
+        let _ = GetCaretPos(&mut now);
+        // With something chosen it is at one of the two ends.
+        let far = |p: (i32, i32)| (p.0 - now.x).abs() + 4 * (p.1 - now.y).abs();
+        match (a, b) {
+            (Some(a), Some(b)) if from != to && far(a) < far(b) => (a.0, a.1, true),
+            (_, Some(b)) => (b.0, b.1, (to as usize) < n),
+            _ => (now.x, now.y, false),
+        }
+    }
+}
+
+/// Sends the block to where the cursor is now.
+fn follow(h: HWND, typed: bool) {
+    let Some(font) = ALL.with_borrow(|a| a.get(&(h.0 as isize)).map(|o| o.font)) else { return };
+    let (x, y, over) = caret(h, font);
+    ALL.with_borrow_mut(|a| {
+        if let Some(o) = a.get_mut(&(h.0 as isize)) {
+            o.block.go(x, y, o.line, over, MOTION.get());
+            if typed {
+                o.block.touch();
+            }
+        }
+    });
+    wake(h);
+}
+
+/// Moves the block for as long as there is something to move.
+fn wake(h: HWND) {
+    let go = ALL.with_borrow_mut(|a| a.get_mut(&(h.0 as isize)).is_some_and(|o| o.block.moves() && o.ticked.is_none() && { o.ticked = Some(Instant::now()); true }));
+    unsafe {
+        if go {
+            SetTimer(h, MOVES, 10, None);
+        }
+    }
+    spoil(h);
+}
+
+/// Has the block drawn anew: where it was and where it is.
+fn spoil(h: HWND) {
+    let Some(rects) = ALL.with_borrow(|a| a.get(&(h.0 as isize)).map(|o| [o.drawn, o.block.bounds()])) else { return };
+    for r in rects.into_iter().flatten() {
+        let _ = unsafe { InvalidateRect(h, Some(&RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 }), false) };
+    }
+}
+
+fn tick(h: HWND) {
+    let moves = ALL.with_borrow_mut(|a| {
+        a.get_mut(&(h.0 as isize)).is_some_and(|o| {
+            let now = Instant::now();
+            let dt = o.ticked.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
+            let on = o.block.tick(dt.min(0.05));
+            if !on {
+                o.ticked = None;
+            }
+            on
+        })
+    });
+    if !moves {
+        let _ = unsafe { KillTimer(h, MOVES) };
+    }
+    spoil(h);
 }
 
 /// Hands Up and Down over like Enter, for a field with a list below it.
@@ -112,7 +241,19 @@ pub fn give_arrows(h: HWND) {
 pub fn set_font(h: HWND, font: Font) {
     let f = Text::make_font(font);
     unsafe { SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1)) };
-    let old = ALL.with_borrow_mut(|a| a.get_mut(&(h.0 as isize)).map(|o| std::mem::replace(&mut o.font, f)));
+    let line = with_font(h, f, |dc| unsafe {
+        let mut t = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut t);
+        t.tmHeight.max(1)
+    });
+    // Room for the cursor after the last letter. Without it Windows lets it stand on that letter.
+    unsafe { SendMessageW(h, EM_SETMARGINS, WPARAM(2), LPARAM((cursor::width(line) as isize) << 16)) };
+    let old = ALL.with_borrow_mut(|a| {
+        a.get_mut(&(h.0 as isize)).map(|o| {
+            o.line = line;
+            std::mem::replace(&mut o.font, f)
+        })
+    });
     if let Some(old) = old {
         unsafe {
             let _ = DeleteObject(old);
@@ -168,7 +309,6 @@ pub fn set(h: HWND, s: &str) {
 
 /// Shows the text from its beginning, unless someone is typing there. A box keeps the scrolling it had when it was smaller.
 pub fn from_start(h: HWND) {
-    use windows::Win32::UI::{Controls::{EM_SCROLLCARET, EM_SETSEL}, Input::KeyboardAndMouse::GetFocus};
     unsafe {
         if GetFocus() != h {
             SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(0));
@@ -285,14 +425,67 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     let Some(before) = ALL.with_borrow(|a| a.get(&(h.0 as isize)).map(|o| o.before)) else {
         return unsafe { DefWindowProcW(h, m, wp, l) };
     };
-    // An empty field draws its ground and its hint in one go, so that it never stands there blank in between.
-    if wp.0 == 0 && m == WM_PAINT && hint(h) {
-        return LRESULT(0);
+    match m {
+        // The ground, the letters and the cursor are drawn in one go, so that nothing is ever missing in between.
+        WM_PAINT if wp.0 == 0 => {
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                paint(h, dc, before);
+                let _ = EndPaint(h, &ps);
+            }
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_TIMER if wp.0 == MOVES => {
+            tick(h);
+            return LRESULT(0);
+        }
+        _ => {}
     }
-    if m == WM_ERASEBKGND && unsafe { GetWindowTextLengthW(h) } == 0 {
-        return LRESULT(1);
+    if matches!(m, WM_SETFOCUS | WM_KILLFOCUS) {
+        ALL.with_borrow_mut(|a| {
+            if let Some(o) = a.get_mut(&(h.0 as isize)) {
+                o.focused = m == WM_SETFOCUS;
+            }
+        });
     }
+    let has_it = || ALL.with_borrow(|a| a.get(&(h.0 as isize)).is_some_and(|o| o.focused));
     let r = unsafe { CallWindowProcW(before, h, m, wp, l) };
+    match m {
+        WM_SETFOCUS | WM_SETFONT if m == WM_SETFOCUS || has_it() => {
+            // Windows keeps its own thin cursor, which magnifiers follow; a new one is out of sight until someone shows it.
+            unsafe {
+                let mut p = POINT::default();
+                let _ = GetCaretPos(&mut p);
+                let _ = CreateCaret(h, None, 1, 1);
+                let _ = SetCaretPos(p.x, p.y);
+                let _ = InvalidateRect(h, None, false);
+            }
+            follow(h, false);
+        }
+        WM_KILLFOCUS => {
+            ALL.with_borrow_mut(|a| {
+                if let Some(o) = a.get_mut(&(h.0 as isize)) {
+                    o.block.leave();
+                }
+            });
+            wake(h);
+            let _ = unsafe { InvalidateRect(h, None, false) };
+        }
+        WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_REPLACESEL | WM_SETTEXT if has_it() => follow(h, true),
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_SIZE | WM_MOUSEWHEEL | EM_SETSEL | EM_SCROLLCARET if has_it() => follow(h, false),
+        WM_MOUSEMOVE if wp.0 & 1 == 1 && has_it() => follow(h, false),
+        _ => {}
+    }
+    // Windows' field writes on the screen by itself for some of these, over the cursor, so all of it is drawn at once again.
+    // Telling it to hold still (WM_SETREDRAW) would hide the field from screen readers for that moment.
+    if matches!(m, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | EM_REPLACESEL | EM_SETSEL) && has_it() {
+        unsafe {
+            let _ = InvalidateRect(h, None, false);
+            let _ = UpdateWindow(h);
+        }
+    }
     match m {
         // The hint comes and goes with the first character.
         WM_CHAR | WM_PASTE | WM_CLEAR | WM_CUT | WM_UNDO if unsafe { GetWindowTextLengthW(h) } < 2 => unsafe {
@@ -314,33 +507,45 @@ extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
     r
 }
 
-fn hint(h: HWND) -> bool {
-    if unsafe { GetWindowTextLengthW(h) } > 0 {
-        return false;
+/// The whole field: its ground, its letters or its hint, and the cursor.
+unsafe fn paint(h: HWND, dc: HDC, before: WNDPROC) {
+    let mut r = RECT::default();
+    let _ = GetClientRect(h, &mut r);
+    let (wide, high) = (r.right.max(1), r.bottom.max(1));
+    let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: wide, biHeight: -high, biPlanes: 1, biBitCount: 32, ..Default::default() };
+    let mut bits = std::ptr::null_mut();
+    let mem = CreateCompatibleDC(dc);
+    let Ok(sheet) = CreateDIBSection(mem, &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(mem);
+        return;
+    };
+    let was = SelectObject(mem, sheet);
+    FillRect(mem, &r, HBRUSH(colours(WPARAM(mem.0 as usize)).0 as *mut _));
+    if GetWindowTextLengthW(h) > 0 {
+        CallWindowProcW(before, h, WM_PRINTCLIENT, WPARAM(mem.0 as usize), LPARAM(PRF_CLIENT as isize));
     }
-    ALL.with_borrow(|a| {
-        let (Some(o), Some(soft)) = (a.get(&(h.0 as isize)), LOOK.with_borrow(|l| l.as_ref().map(|l| l.soft))) else { return false };
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetClientRect(h, &mut r);
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
-            let mem = CreateCompatibleDC(dc);
-            let sheet = CreateCompatibleBitmap(dc, r.right.max(1), r.bottom.max(1));
-            let (was, font) = (SelectObject(mem, sheet), SelectObject(mem, o.font));
-            FillRect(mem, &r, HBRUSH(colours(WPARAM(mem.0 as usize)).0 as *mut _));
-            SetTextColor(mem, soft);
+    let bgr = |c: COLORREF| [(c.0 >> 16) as u8, (c.0 >> 8) as u8, c.0 as u8];
+    let empty = GetWindowTextLengthW(h) == 0;
+    ALL.with_borrow_mut(|a| LOOK.with_borrow(|l| {
+        let (Some(o), Some(l)) = (a.get_mut(&(h.0 as isize)), l) else { return };
+        if empty {
+            let font = SelectObject(mem, o.font);
+            SetTextColor(mem, l.soft);
             SetBkMode(mem, TRANSPARENT);
-            let _ = TextOutW(mem, 1, 0, &o.hint);
-            let _ = BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            // Beside the cursor, not under it.
+            let from = if o.focused { cursor::width(o.line) + 3 } else { 1 };
+            let _ = TextOutW(mem, from, 0, &o.hint);
             SelectObject(mem, font);
-            SelectObject(mem, was);
-            let _ = DeleteObject(sheet);
-            let _ = DeleteDC(mem);
-            let _ = EndPaint(h, &ps);
         }
-        true
-    })
+        let _ = GdiFlush();
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut [u8; 4], wide as usize * high as usize);
+        cursor::draw(pixels, wide as usize, &o.block, bgr(l.back), bgr(l.text), bgr(l.block));
+        o.drawn = o.block.bounds();
+    }));
+    let _ = BitBlt(dc, 0, 0, wide, high, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, was);
+    let _ = DeleteObject(sheet);
+    let _ = DeleteDC(mem);
 }
 
 #[cfg(test)]
@@ -425,6 +630,140 @@ mod tests {
             hold(false, false);
             let _ = unsafe { DestroyWindow(h) };
         }
+    }
+
+    /// A window far outside every screen, that never takes the keyboard: Windows draws nothing for one that is not shown.
+    fn stand() -> HWND {
+        extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_CTLCOLOREDIT { colours(wp) } else { unsafe { DefWindowProcW(h, m, wp, l) } }
+        }
+        unsafe {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance(), lpszClassName: w!("DeepDiveStand"), ..Default::default() });
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DeepDiveStand"), None, WS_POPUP, -9000, -9000, 700, 400, None, None, instance(), None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            h
+        }
+    }
+
+    /// Draws a field the way it is on screen and gives its pixels, as blue, green, red.
+    fn picture(h: HWND, wide: i32, high: i32) -> Vec<[u8; 4]> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: wide, biHeight: -high, biPlanes: 1, biBitCount: 32, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let sheet = CreateDIBSection(dc, &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let was = SelectObject(dc, sheet);
+            let before = ALL.with_borrow(|a| a[&(h.0 as isize)].before);
+            paint(h, dc, before);
+            let _ = GdiFlush();
+            let out = std::slice::from_raw_parts(bits as *const [u8; 4], (wide * high) as usize).to_vec();
+            SelectObject(dc, was);
+            let _ = (DeleteObject(sheet), DeleteDC(dc));
+            out
+        }
+    }
+
+    #[test]
+    fn the_cursor_stands_after_the_last_letter_and_never_on_it() {
+        set_theme(&Theme::default());
+        set_motion(false);
+        let stand = stand();
+        for (kind, px, wide) in [(Kind::Line, 16, 200), (Kind::Line, 33, 300), (Kind::Secret, 16, 200), (Kind::Whole, 16, 200)] {
+            let h = make(stand, "Ask", "Field", kind).unwrap();
+            set_font(h, Font { px, ..Default::default() });
+            let line = ALL.with_borrow(|a| a[&(h.0 as isize)].line);
+            let high = line * if kind == Kind::Whole { 5 } else { 1 };
+            unsafe {
+                let _ = SetWindowPos(h, None, 0, 0, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(h, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+            }
+            let bounds = || ALL.with_borrow(|a| a[&(h.0 as isize)].block.bounds().unwrap());
+            assert!(bounds().0 <= 2, "at the start of an empty field");
+            let mut last = 0;
+            // Far more than fits, so that it has to move along or go on below.
+            for c in "can you open the chat and send a message to say Good night, Anna mia".chars() {
+                unsafe { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(1)) };
+                let b = bounds();
+                assert!(b.0 >= 0 && b.2 <= wide && b.1 >= 0 && b.3 <= high, "all of it is in the field: {b:?} of {wide} by {high}, {kind}", kind = px);
+                // Without the block there is nothing where it stands.
+                let shown = picture(h, wide, high);
+                let kept = ALL.with_borrow_mut(|a| std::mem::take(&mut a.get_mut(&(h.0 as isize)).unwrap().block));
+                let bare = picture(h, wide, high);
+                ALL.with_borrow_mut(|a| a.get_mut(&(h.0 as isize)).unwrap().block = kept);
+                let ground = bare[(high * wide - 1) as usize];
+                let under = (b.1..b.3).flat_map(|y| (b.0..b.2).map(move |x| (y * wide + x) as usize)).filter(|i| bare[*i][..3] != ground[..3]).count();
+                assert_eq!(under, 0, "a letter is under it after {:?}", text(h));
+                assert!(shown.iter().zip(&bare).any(|(a, b)| a != b), "it can be seen");
+                if c != ' ' && kind != Kind::Whole {
+                    // It stands close to the last letter, not somewhere behind.
+                    let ink = (0..wide).rev().find(|x| (0..high).any(|y| bare[(y * wide + x) as usize][..3] != ground[..3])).unwrap();
+                    assert!((0..=5).contains(&(b.0 - ink)), "{} after the last letter", b.0 - ink);
+                }
+                last = b.2;
+            }
+            assert!(last > 0);
+            // In the middle it goes to the letter there.
+            unsafe { SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(0)) };
+            assert!(bounds().0 <= 2 && bounds().1 <= line);
+            unsafe { SendMessageW(h, WM_KILLFOCUS, WPARAM(0), LPARAM(0)) };
+            assert!(ALL.with_borrow(|a| a[&(h.0 as isize)].block.bounds().is_none()));
+            let _ = unsafe { DestroyWindow(h) };
+        }
+        set_motion(true);
+        let _ = unsafe { DestroyWindow(stand) };
+    }
+
+    /// Writes how it looks and moves to `DEEPDIVE_FILM`: rows of frames while a letter is typed, 16 ms apart.
+    #[test]
+    #[ignore = "makes a picture for people to look at"]
+    fn film() {
+        let to = std::env::var("DEEPDIVE_FILM").unwrap();
+        set_motion(true);
+        let stand = stand();
+        let (wide, high, k) = (250, 24, 3usize);
+        let mut rows: Vec<Vec<[u8; 4]>> = vec![];
+        for light in [false, true] {
+            set_theme(&if light { Theme::light() } else { Theme::default() });
+            let h = make(stand, "Ask, or say what to do", "Field", Kind::Line).unwrap();
+            set_font(h, Font { px: 18, ..Default::default() });
+            unsafe {
+                let _ = SetWindowPos(h, None, 0, 0, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(h, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+            }
+            let go = |n: usize| ALL.with_borrow_mut(|a| (0..n).for_each(|_| { a.get_mut(&(h.0 as isize)).unwrap().block.tick(0.016); }));
+            go(3);
+            rows.push(picture(h, wide, high));
+            go(60);
+            rows.push(picture(h, wide, high));
+            for c in "message Anna to say Good night mia".chars() {
+                unsafe { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(1)) };
+                go(5);
+                if c == 'g' || c == 'A' {
+                    rows.push(picture(h, wide, high));
+                }
+            }
+            go(20);
+            rows.push(picture(h, wide, high));
+            unsafe { SendMessageW(h, EM_SETSEL, WPARAM(14), LPARAM(14)) };
+            for n in [2, 2, 2, 3, 4, 20] {
+                go(n);
+                rows.push(picture(h, wide, high));
+            }
+            go(60);
+            rows.push(picture(h, wide, high));
+            let _ = unsafe { DestroyWindow(h) };
+        }
+        let _ = unsafe { DestroyWindow(stand) };
+        let (w, rh) = (wide as usize, high as usize + 4);
+        let mut out = format!("P6 {} {} 255\n", w * k * 2, rh * k * rows.len() / 2).into_bytes();
+        for y in 0..rh * k * rows.len() / 2 {
+            for x in 0..w * k * 2 {
+                let (row, line, col) = (y / k / rh, y / k % rh, x / k);
+                let p = rows[row + if col >= w { rows.len() / 2 } else { 0 }].get(line * w + col % w).filter(|_| line < high as usize).copied().unwrap_or([90, 90, 90, 0]);
+                out.extend([p[2], p[1], p[0]]);
+            }
+        }
+        std::fs::write(to, out).unwrap();
     }
 
     #[test]

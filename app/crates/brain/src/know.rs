@@ -3,6 +3,7 @@
 
 use crate::steps::{unquote, Kind, Step};
 use crate::words::{key, lead, shorten, tail, words};
+use crate::route::COMMON;
 use deepdive_types::{Fact, FoundFile, Search};
 
 /// A question about the computer that is answered by looking it up.
@@ -288,6 +289,10 @@ fn asking(s: &str, raw: &str) -> Option<Step> {
     if has(&["apps", "programs", "applications", "software"]) && has(&["installed", "do i have", "have", "on my computer", "on this computer", "on my pc", "in my system", "on my system"]) {
         return make(Ask::Installed, "");
     }
+    // "Find out on this page whether the museum is open" is about the page.
+    if has(&["page", "site", "website", "article", "document", "email", "mail"]) {
+        return None;
+    }
     if has(&["windows are open", "apps are open", "programs are open", "is open", "is running", "apps are running", "programs are running", "open windows", "running apps", "running programs", "open apps"]) {
         return make(Ask::Open, "");
     }
@@ -392,6 +397,15 @@ pub fn on_screen(s: &str) -> bool {
     // "Is it going to rain", "how does this work": no more about the window than about the world.
     let loose = lead(&said, &["is it going to", "will it", "is it true", "how does this work", "how does it work", "is it possible", "is it safe", "is it ok", "what time is it", "is this true"]).is_some();
     !loose && words(s).iter().any(|w| HERE.contains(&w.as_str()))
+}
+
+/// How many of the things a question is about are in these texts?
+pub fn shared<'a>(question: &str, texts: impl Iterator<Item = &'a str>) -> usize {
+    const ASKING: &[&str] = &["what", "when", "where", "which", "who", "why", "how", "does", "did", "was", "were", "are", "will", "can", "want", "have", "has", "get", "much", "many", "long", "time", "there", "tell", "you", "your", "their", "they"];
+    let shown: Vec<String> = texts.flat_map(words).collect();
+    let same = |a: &str, b: &str| a == b || a.len() > 3 && b.len() > 3 && (a.starts_with(b) || b.starts_with(a));
+    let about: std::collections::HashSet<String> = words(question).into_iter().filter(|w| w.len() > 2 && !ASKING.contains(&w.as_str()) && !COMMON.contains(&w.as_str())).collect();
+    about.iter().filter(|w| shown.iter().any(|s| same(w, s))).count()
 }
 
 #[cfg(test)]

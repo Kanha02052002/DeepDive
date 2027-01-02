@@ -822,8 +822,8 @@ fn menu(m: &Story, env: &Env, room: f32, b: &mut Build) -> (f32, f32) {
     let (w, pad) = (wide_for(360.0, env, b), b.px(7.0));
     let (mut font, small, side, inner) = (b.font(15.0, false), b.font(13.0, false), pad + b.px(11.0), w - 2.0 * pad);
     let low = (b.text.line(small) * 1.04).round();
-    let count = 6.0 + (m.behind_count() > 0) as u8 as f32;
-    let tall = |row: f32| count * row + 2.0 * pad + b.px(13.0);
+    let count = 7.0 + (m.behind_count() > 0) as u8 as f32;
+    let tall = |row: f32| count * row + 2.0 * pad + 2.0 * b.px(13.0);
     let row = b.text.line(font) + b.px(18.0);
     // Very large words on a small screen leave no room for what each mode does; a screen reader still says it.
     let (row, high) = if tall(row) + 3.0 * low <= room { (row, row + low) } else { (row.min(((room - tall(0.0)) / count).floor()), 0.0) };
@@ -835,11 +835,13 @@ fn menu(m: &Story, env: &Env, room: f32, b: &mut Build) -> (f32, f32) {
     let mut entry = |b: &mut Build, key: Key, name: String, help: &str, on: Option<bool>, act: Act| {
         let brief = help.is_empty() || high == 0.0;
         let h = if brief { row } else { high };
-        if key.0 == "behind" {
+        if key.0 == "behind" || key.0 == "quit" {
             // A thin line, and room round it.
             y += b.px(6.0);
-            b.put(("rule", 0), R::new(side, y, w - 2.0 * side, b.px(1.0).max(1.0)), What::Rule, None);
+            b.put(("rule", (key.0 == "quit") as u32), R::new(side, y, w - 2.0 * side, b.px(1.0).max(1.0)), What::Rule, None);
             y += b.px(7.0);
+        }
+        if key.0 == "behind" {
             b.put(key, R::new(pad, y, inner, h), What::Button { label: name.clone(), font, look: Look::Toggle(m.behind || m.busy()) }, Some(act));
             b.line(("label", 0), &name, font, Role::Text, side + b.px(28.0), y, h, inner - b.px(39.0 + 52.0));
         } else {
@@ -859,6 +861,7 @@ fn menu(m: &Story, env: &Env, room: f32, b: &mut Build) -> (f32, f32) {
     }
     entry(b, ("undo", 0), "Undo the last action".into(), "", None, Act::Undo(1));
     entry(b, ("settings", 0), "Settings".into(), "", None, Act::Settings);
+    entry(b, ("quit", 0), "Stop DeepDive".into(), "", None, Act::Quit);
     (w, y + pad)
 }
 

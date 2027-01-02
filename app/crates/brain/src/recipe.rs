@@ -30,6 +30,12 @@ pub struct Recipe {
 impl Recipe {
     pub fn allows(&self, action: &str) -> bool {
         // A picture shows no more than the names and texts that a skill with a window gets anyway.
+        // The same two things in a window where only a picture tells what is there.
+        let action = match action {
+            "point" => "press",
+            "write" => "type",
+            other => other,
+        };
         ENDS.contains(&action) || self.actions.iter().any(|a| a == action) || action == "look" && crate::plan::needs_window(self)
     }
 }

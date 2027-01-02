@@ -55,6 +55,8 @@ pub struct WindowsScreen {
     started: Option<(String, apps::Started)>,
     /// What was in front before the last launch.
     was_front: WindowId,
+    /// How the last picture looked.
+    mark: Option<picture::Mark>,
 }
 
 /// A window that DeepDive opened. Window ids are used again by Windows, so the process has to match too.
@@ -116,7 +118,7 @@ impl WindowsScreen {
             let one = START.lock().unwrap_or_else(|e| e.into_inner());
             let uia = Uia::new().map_err(fail)?;
             drop(one);
-            Ok(Self { waiter: Waiter::new(&uia), uia, kept: Vec::new(), before: Before::default(), apps: Vec::new(), started: None, was_front: 0 })
+            Ok(Self { waiter: Waiter::new(&uia), uia, kept: Vec::new(), before: Before::default(), apps: Vec::new(), started: None, was_front: 0, mark: None })
         }
     }
 
@@ -249,7 +251,7 @@ impl WindowsScreen {
             }
         }
         let Some((at, el)) = self.uia.focused() else {
-            return Err(ScreenError::Refused("it could not be checked where the text would go".into()));
+            return Err(ScreenError::Refused(UNKNOWN_FOCUS.into()));
         };
         self.may_type(window, &at, &el)?;
         if e.is_none() && no_typing(at.role) {
@@ -321,7 +323,7 @@ impl WindowsScreen {
                 r => r?,
             },
             None if command || !input::could_type(&keys) => {}
-            None => return Err(ScreenError::Refused("it could not be checked where the keys would go".into())),
+            None => return Err(ScreenError::Refused(UNKNOWN_FOCUS.into())),
         }
         hands.chord(&keys)?;
         Ok((Way::Front, None))
@@ -490,7 +492,19 @@ impl Screen for WindowsScreen {
 
     fn picture(&mut self, window: WindowId) -> Result<String, ScreenError> {
         not_ours(window)?;
-        picture::take(&self.uia, win::hwnd(window))
+        self.photo(window, false)
+    }
+
+    fn picture_unchecked(&mut self, window: WindowId) -> Result<String, ScreenError> {
+        not_ours(window)?;
+        self.photo(window, true)
+    }
+
+    fn spot(&mut self, window: WindowId, x: u32, y: u32) -> Option<(i32, i32)> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(win::hwnd(window), &mut r) }.ok()?;
+        let part = |from: i32, to: i32, n: u32| from + ((to - from) as i64 * n.min(1000) as i64 / 1000) as i32;
+        Some((part(r.left, r.right, x).min(r.right - 1), part(r.top, r.bottom, y).min(r.bottom - 1)))
     }
 
     fn snapshot(&mut self, window: WindowId) -> Result<Snapshot, ScreenError> {
@@ -525,6 +539,11 @@ impl Screen for WindowsScreen {
         Ok(Snapshot { window: win::describe(win::hwnd(window)), elements: scan.elements, took_ms: start.elapsed().as_millis() as u32, fingerprint: marks.0 })
     }
 
+    fn under(&mut self, window: WindowId, at: (i32, i32)) -> Option<Element> {
+        not_ours(window).ok()?;
+        self.uia.under(win::hwnd(window), at)
+    }
+
     fn act(&mut self, window: WindowId, action: &Action, way: Way) -> Result<Done, ScreenError> {
         let start = Instant::now();
         match action {
@@ -537,8 +556,8 @@ impl Screen for WindowsScreen {
                 self.was_front = win::id(unsafe { GetForegroundWindow() });
                 self.launch(app, way)?
             }
-            Action::Go { to } => {
-                apps::go(to, way)?;
+            Action::Go { to, browser } => {
+                apps::go(to, browser, way)?;
                 (way, None)
             }
             Action::OpenFile { path } => {
@@ -584,6 +603,9 @@ impl Screen for WindowsScreen {
                     Action::Press { element } => self.press(window, element, true, way),
                     Action::Click { element, click: Click::Left } => self.press(window, element, false, way),
                     Action::Click { .. } | Action::Drag { .. } if way == Way::Background => Err(ScreenError::NeedsFront),
+                    Action::At { .. } | Action::Blind { .. } if way == Way::Background => Err(ScreenError::NeedsFront),
+                    Action::Blind { text, keys } => self.blind(window, text, keys),
+                    Action::At { x, y, click } => self.at(window, *x, *y, *click),
                     Action::Click { element, click } => self.click(window, element, *click),
                     Action::Drag { from, to } => self.drag(window, from, to),
                     Action::Type { element, text, append } => self.type_text(window, element.as_ref(), text, *append, way),
@@ -704,6 +726,49 @@ impl Screen for WindowsScreen {
 }
 
 impl WindowsScreen {
+    /// Only for tests: every window is read part by part, as one that gives no answer as a whole.
+    #[doc(hidden)]
+    pub fn only_in_parts(&mut self) {
+        self.uia.parts = true;
+    }
+
+    fn photo(&mut self, window: WindowId, unchecked: bool) -> Result<String, ScreenError> {
+        self.mark = None;
+        let (picture, mark) = picture::take(&self.uia, win::hwnd(window), unchecked)?;
+        self.mark = Some(mark);
+        Ok(picture)
+    }
+
+    /// Without knowing what has the keyboard. As soon as that can be told, the usual rules count.
+    fn blind(&mut self, window: WindowId, text: &str, keys: &str) -> Res<(Way, Option<Undo>)> {
+        if self.uia.focused().is_some() {
+            return if text.is_empty() { self.keys(window, keys, Way::Front) } else { self.type_keys(window, None, text, true) };
+        }
+        let mut hands = input::Hands::on(win::hwnd(window))?;
+        if text.is_empty() {
+            let Some(keys) = input::parse(keys) else { return failed("those keys are not known") };
+            hands.chord(&keys)?;
+        } else {
+            hands.text(text, &[VK_SHIFT, VK_RETURN])?;
+        }
+        Ok((Way::Front, None))
+    }
+
+    /// A real click on a place that was found in the last picture of this window.
+    fn at(&mut self, window: WindowId, x: u32, y: u32, click: Click) -> Res<(Way, Option<Undo>)> {
+        let h = win::hwnd(window);
+        if self.mark.as_ref().is_none_or(|m| m.window != h) {
+            return failed("there is no picture of this window");
+        }
+        let mut hands = input::Hands::on(h)?;
+        if !self.mark.take().is_some_and(|m| m.still(x, y).unwrap_or(false)) {
+            return Err(ScreenError::Stale);
+        }
+        let Some(at) = self.spot(window, x, y) else { return Err(ScreenError::Closed) };
+        hands.click(at, click)?;
+        Ok((Way::Front, None))
+    }
+
     fn drag(&mut self, window: WindowId, from: &Element, to: &Element) -> Res<(Way, Option<Undo>)> {
         let mut hands = input::Hands::on(win::hwnd(window))?;
         let (a, b) = (self.live(window, from)?.1.rect.centre(), self.live(window, to)?.1.rect.centre());

@@ -23,3 +23,6 @@ __pycache__/
 !/app/crates/voice/tests/said.jsonl
 
 .claude/
+
+# Settings, encrypted keys and logs of the offline setup on this computer
+/offline/

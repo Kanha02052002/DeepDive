@@ -133,7 +133,7 @@ pub fn menu(window: HWND, mode: Mode) -> u32 {
         add(6, w!("Undo the last action"));
         add(5, w!("Settings"));
         line();
-        add(7, w!("Quit DeepDive"));
+        add(7, w!("Stop DeepDive"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let front = GetForegroundWindow();

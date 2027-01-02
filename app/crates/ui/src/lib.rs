@@ -17,6 +17,7 @@ mod access;
 pub mod companion;
 #[doc(hidden)]
 pub mod demo;
+mod cursor;
 mod edit;
 #[doc(hidden)]
 pub mod icons;

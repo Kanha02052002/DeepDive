@@ -130,10 +130,16 @@ pub enum Action {
     /// Positive is down. `element: None` scrolls the window's main area.
     Scroll { element: Option<Element>, notches: i32 },
     Drag { from: Element, to: Element },
+    /// A place in the window as the last picture of it showed it, in thousandths from the left and the top. Refused as stale
+    /// when it looks different there by now.
+    At { x: u32, y: u32, click: Click },
+    /// Types where the cursor is, or presses keys, in a window that does not tell where that is. Only after the person said yes.
+    Blind { text: String, keys: String },
     Activate { window: WindowId },
     Launch { app: String },
     /// Opens a website, a folder or a Windows settings page. Only what `safe_address` allows.
-    Go { to: String },
+    /// `browser` is the one the person named, such as "chrome"; empty is the usual one.
+    Go { to: String, browser: String },
     /// Shows a file or folder in File Explorer. Nothing is opened or run.
     Reveal { path: String },
     /// Opens a document, picture, song or video in its usual program. Only what `safe_file` allows.
@@ -422,6 +428,11 @@ impl fmt::Display for ScreenError {
 impl std::error::Error for ScreenError {}
 
 /// Reads and drives windows. Lives on one worker thread.
+/// Why there is no picture of a window whose controls give no answer.
+pub const UNCHECKED: &str = "it could not be checked whether it shows a password";
+/// Why nothing was typed into a window that does not tell where the cursor is.
+pub const UNKNOWN_FOCUS: &str = "it could not be checked where that would go";
+
 pub trait Screen {
     /// The window the person used last, other than DeepDive's own.
     fn front(&mut self) -> Option<Window>;
@@ -444,6 +455,18 @@ pub trait Screen {
     /// refused while a password field is shown.
     fn picture(&mut self, _window: WindowId) -> Result<String, ScreenError> {
         Err(ScreenError::Failed("pictures cannot be taken here".into()))
+    }
+    /// The same when it could not be found out whether a password is shown (`UNCHECKED`) and the person said yes to it.
+    fn picture_unchecked(&mut self, window: WindowId) -> Result<String, ScreenError> {
+        self.picture(window)
+    }
+    /// Where on the screen a place of a picture is, in thousandths of the window.
+    fn spot(&mut self, _window: WindowId, _x: u32, _y: u32) -> Option<(i32, i32)> {
+        None
+    }
+    /// What the window itself says is at that place of the screen. One that does not tell what is in it may still tell this.
+    fn under(&mut self, _window: WindowId, _at: (i32, i32)) -> Option<Element> {
+        None
     }
     fn act(&mut self, window: WindowId, action: &Action, way: Way) -> Result<Done, ScreenError>;
     fn undo(&mut self, undo: &Undo, way: Way) -> Result<(), ScreenError>;
@@ -522,6 +545,15 @@ pub trait Model: Send + Sync {
     }
     /// `piece` gets text as it arrives and returns false to stop early.
     fn chat(&self, messages: &[Message], max_tokens: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError>;
+    /// Does better when it only picks among the moves there are than when it thinks up the next step by itself. True for models
+    /// that run on this computer.
+    fn guided(&self) -> bool {
+        false
+    }
+    /// The same as `chat`, with the answer held to a JSON schema where the service can do that. Check the answer all the same.
+    fn chat_as(&self, messages: &[Message], max_tokens: u32, _shape: &serde_json::Value, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.chat(messages, max_tokens, piece)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

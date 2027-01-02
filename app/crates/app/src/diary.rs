@@ -96,9 +96,21 @@ impl Model for Logged {
         out
     }
     fn chat(&self, messages: &[Message], most: u32, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.followed(messages, piece, |piece| self.0.chat(messages, most, piece))
+    }
+    fn guided(&self) -> bool {
+        self.0.guided()
+    }
+    fn chat_as(&self, messages: &[Message], most: u32, shape: &serde_json::Value, piece: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+        self.followed(messages, piece, |piece| self.0.chat_as(messages, most, shape, piece))
+    }
+}
+
+impl Logged {
+    fn followed(&self, messages: &[Message], piece: &mut dyn FnMut(&str) -> bool, ask: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> Result<String, ModelError>) -> Result<String, ModelError> {
         let began = Instant::now();
         let mut first = None;
-        let out = self.0.chat(messages, most, &mut |p| {
+        let out = ask(&mut |p| {
             first.get_or_insert_with(|| began.elapsed());
             piece(p)
         });
@@ -131,6 +143,34 @@ mod tests {
             piece(self.0);
             Ok(self.0.into())
         }
+    }
+
+    #[test]
+    fn what_a_model_can_do_is_not_lost_on_the_way() {
+        struct Guided;
+        impl Model for Guided {
+            fn label(&self) -> String {
+                "Test".into()
+            }
+            fn skills(&self) -> Skills {
+                Skills::default()
+            }
+            fn choose(&self, _: &str, _: &str, _: &[String]) -> Result<Choice, ModelError> {
+                Err(ModelError::Stopped)
+            }
+            fn chat(&self, _: &[Message], _: u32, _: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+                Ok("without a shape".into())
+            }
+            fn guided(&self) -> bool {
+                true
+            }
+            fn chat_as(&self, _: &[Message], _: u32, shape: &serde_json::Value, _: &mut dyn FnMut(&str) -> bool) -> Result<String, ModelError> {
+                Ok(shape.to_string())
+            }
+        }
+        let m = Logged(Arc::new(Guided));
+        assert!(m.guided());
+        assert_eq!(m.chat_as(&[], 10, &serde_json::json!({"type": "object"}), &mut |_| true).unwrap(), r#"{"type":"object"}"#);
     }
 
     /// The only test in this program that turns the log on, in a folder of its own.

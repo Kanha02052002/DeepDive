@@ -1,7 +1,7 @@
 //! What one window looks like, for a model that understands pictures. The picture lives only in memory.
 
 use crate::{failed, snap::Uia, win, Res};
-use deepdive_types::ScreenError;
+use deepdive_types::{ScreenError, UNCHECKED};
 use windows::{
     core::{w, Interface, PWSTR, VARIANT},
     Win32::{
@@ -17,7 +17,8 @@ use windows::{
 const LONG: u32 = 1280;
 
 /// Only this window, also when others cover it. Never one that shows a password field.
-pub fn take(uia: &Uia, h: HWND) -> Res<String> {
+/// With it comes what is needed to see later whether a place still looks the same.
+pub fn take(uia: &Uia, h: HWND, unchecked: bool) -> Res<(String, Mark)> {
     if !win::exists(h) {
         return Err(ScreenError::Closed);
     }
@@ -29,14 +30,65 @@ pub fn take(uia: &Uia, h: HWND) -> Res<String> {
     }
     let pixels = pixels(h)?;
     // After taking it, so that a field that came up meanwhile counts too.
-    if password(uia, h) {
-        return Err(ScreenError::Refused("the window shows a password field".into()));
+    match password(uia, h) {
+        Some(true) => return Err(ScreenError::Refused("the window shows a password field".into())),
+        None if !unchecked => return Err(ScreenError::Refused(UNCHECKED.into())),
+        _ => {}
     }
-    jpeg(&pixels).map(|j| base64(&j)).map_err(|e| ScreenError::Failed(format!("the picture could not be made ({:#010x})", e.code().0)))
+    let mark = Mark::of(h, &pixels);
+    jpeg(&pixels).map(|j| (base64(&j), mark)).map_err(|e| ScreenError::Failed(format!("the picture could not be made ({:#010x})", e.code().0)))
 }
 
-/// Is a password field on show? When that cannot be found out, yes.
-fn password(uia: &Uia, h: HWND) -> bool {
+/// A small grey copy of a picture.
+pub struct Mark {
+    pub window: HWND,
+    w: usize,
+    h: usize,
+    grey: Vec<u8>,
+}
+
+impl Mark {
+    /// So many points of the window make one of the copy, each way.
+    const STEP: usize = 6;
+
+    fn of(window: HWND, p: &Pixels) -> Self {
+        let (w, h) = (p.w as usize / Self::STEP, p.h as usize / Self::STEP);
+        let grey = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w * Self::STEP, i / w * Self::STEP);
+                let sum: u32 = (0..Self::STEP * Self::STEP).map(|n| {
+                    let at = ((y + n / Self::STEP) * p.w as usize + x + n % Self::STEP) * 4;
+                    p.bytes[at..at + 3].iter().map(|b| *b as u32).sum::<u32>()
+                }).sum();
+                (sum / (3 * Self::STEP * Self::STEP) as u32) as u8
+            })
+            .collect();
+        Self { window, w, h, grey }
+    }
+
+    /// Does it look the same round this place, given in thousandths? A cursor that blinks or a light under the mouse is no change.
+    fn same(&self, other: &Self, x: u32, y: u32) -> bool {
+        if (self.w, self.h) != (other.w, other.h) {
+            return false;
+        }
+        let (cx, cy) = (x as usize * self.w / 1000, y as usize * self.h / 1000);
+        let (mut all, mut other_now) = (0, 0);
+        for y in cy.saturating_sub(4)..(cy + 5).min(self.h) {
+            for x in cx.saturating_sub(16)..(cx + 17).min(self.w) {
+                all += 1;
+                other_now += (self.grey[y * self.w + x].abs_diff(other.grey[y * self.w + x]) > 24) as usize;
+            }
+        }
+        all > 0 && other_now * 12 <= all
+    }
+
+    pub fn still(&self, x: u32, y: u32) -> Res<bool> {
+        Ok(self.same(&Self::of(self.window, &pixels(self.window)?), x, y))
+    }
+}
+
+/// Is a password field on show? Nothing when that cannot be found out.
+fn password(uia: &Uia, h: HWND) -> Option<bool> {
     let look = || unsafe {
         let secret = uia.auto.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))?;
         let shown = uia.auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
@@ -44,7 +96,16 @@ fn password(uia: &Uia, h: HWND) -> bool {
         uia.auto.ElementFromHandle(h)?.FindFirst(TreeScope_Subtree, &both)
     };
     // "Nothing found" comes back as an error whose code says that all went well.
-    !look().is_err_and(|e: windows::core::Error| e.code().is_ok())
+    match look() {
+        Ok(_) => Some(true),
+        Err(e) if e.code().is_ok() => Some(false),
+        // The window gives no answer as a whole. Then each part that does is looked at.
+        Err(_) => {
+            let scan = uia.scan(win::id(h), false).ok()?;
+            let shown = scan.elements.iter().any(|e| e.password);
+            (shown || scan.left_out == 0 && !scan.elements.is_empty()).then_some(shown)
+        }
+    }
 }
 
 struct Pixels {
@@ -158,6 +219,24 @@ mod tests {
         assert_eq!(fit(2560, 1440), (1280, 720));
         assert_eq!(fit(600, 3000), (256, 1280));
         assert_eq!(fit(400, 300), (400, 300));
+    }
+
+    #[test]
+    fn a_place_that_changed_is_noticed() {
+        let plain = || Pixels { w: 600, h: 300, bytes: [40, 40, 40, 0].repeat(600 * 300) };
+        let with = |x: usize, y: usize, w: usize, h: usize| {
+            let mut p = plain();
+            for i in (y..y + h).flat_map(|y| (x..x + w).map(move |x| y * 600 + x)) {
+                p.bytes[i * 4..i * 4 + 3].fill(220);
+            }
+            Mark::of(HWND::default(), &p)
+        };
+        let was = with(280, 140, 60, 20);
+        assert!(was.same(&with(280, 140, 60, 20), 500, 500));
+        assert!(was.same(&with(280, 140, 62, 20), 500, 500), "a thin cursor does not matter");
+        assert!(!was.same(&with(280, 180, 60, 20), 500, 500), "another line is there now");
+        assert!(was.same(&with(280, 140, 60, 20), 0, 0) && was.same(&with(280, 140, 60, 20), 1000, 1000));
+        assert!(!was.same(&Mark::of(HWND::default(), &Pixels { w: 300, h: 300, bytes: vec![0; 300 * 300 * 4] }), 500, 500));
     }
 
     #[test]

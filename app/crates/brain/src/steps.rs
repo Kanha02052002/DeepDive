@@ -88,6 +88,10 @@ pub struct Step {
     pub find: Option<Search>,
     pub ask: Option<know::Ask>,
     pub with: Option<know::With>,
+    /// A place in a picture of the window, in thousandths, for a window whose controls cannot be read.
+    pub spot: Option<(u32, u32)>,
+    /// Types where the keyboard is, without knowing the field.
+    pub here: bool,
 }
 
 impl Step {
@@ -117,6 +121,8 @@ impl Step {
             find: None,
             ask: None,
             with: None,
+            spot: None,
+            here: false,
         }
     }
     pub fn press(raw: &str, target: &str) -> Self {

@@ -5,6 +5,7 @@ mod choose;
 mod everyday;
 #[cfg(test)]
 mod fake;
+mod guide;
 mod hub;
 mod know;
 mod log;

@@ -16,6 +16,10 @@ pub enum Kind {
     HuggingFace,
     /// One key for the models of many companies, named like "moonshotai/kimi-k3.2-flash".
     OpenRouter,
+    /// The models that NVIDIA itself runs, with its own key. For trying out only, and not for personal data.
+    Nvidia,
+    /// A program on this computer that passes everything on to free models on the internet.
+    FreeLlmApi,
     /// OpenAI, Groq, vLLM and anything else with the same API.
     OpenAi,
     Anthropic,

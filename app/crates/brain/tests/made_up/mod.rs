@@ -9,6 +9,7 @@
 //! link: Chess Club -> chess
 //! ```
 //! Its first line: a name for it, the program, the title, and what an address has to contain to lead there
+//! A line "silent" makes a window whose controls give no answer, and "spot 120 300 -> name" a place in its picture.
 //! ("google.com/search ~chess" is a search with that word in it).
 //! A line "scroll -> name" says what scrolling down shows, "picture" that a picture of it can be taken.
 #![allow(dead_code)]
@@ -39,6 +40,11 @@ struct Page {
     leads: HashMap<u32, (String, bool)>,
     scroll: String,
     picture: bool,
+    /// Its controls give no answer.
+    silent: bool,
+    spots: Vec<(u32, u32, String)>,
+    /// What the window itself says is there.
+    under: Vec<(u32, u32, String)>,
 }
 
 fn pages(text: &str) -> HashMap<String, Page> {
@@ -53,6 +59,20 @@ fn pages(text: &str) -> HashMap<String, Page> {
         let page = all.get_mut(&name).expect("a page begins with #");
         if line == "picture" {
             page.picture = true;
+            continue;
+        }
+        if line == "silent" {
+            (page.silent, page.picture) = (true, true);
+            continue;
+        }
+        if let Some((at, to)) = line.strip_prefix("spot ").and_then(|l| l.split_once(" -> ")) {
+            let (x, y) = at.split_once(' ').unwrap();
+            let (x, y): (u32, u32) = (x.parse().unwrap(), y.parse().unwrap());
+            let (to, name) = to.split_once(" is ").unwrap_or((to, ""));
+            if !name.is_empty() {
+                page.under.push((x, y, name.into()));
+            }
+            page.spots.push((x, y, to.into()));
             continue;
         }
         if let Some(to) = line.strip_prefix("scroll -> ") {
@@ -72,13 +92,13 @@ fn pages(text: &str) -> HashMap<String, Page> {
             "field" | "password" => Role::Field,
             "item" => Role::ListItem,
             // One of the bars of the browser, not of the page.
-            "button" | "bar" => Role::Button,
+            "button" | "bar" | "switch" => Role::Button,
             other => panic!("unknown kind {other}"),
         };
         page.leads.extend(to.map(|to| (id, to)));
         page.els.push(Element {
             id, role, name: rest.trim().into(), automation_id: String::new(), help: String::new(), in_dialog: false, web: page.app == "chrome" && kind != "bar", rect: Rect { x: 0, y: id as i32 * 20, w: 300, h: 18 }, enabled: true,
-            focused: false, password: kind == "password", filled: false, on: None, can: Can { press: role != Role::Text, ..Can::default() },
+            focused: false, password: kind == "password", filled: false, on: (kind == "switch").then_some(true), can: Can { press: role != Role::Text, ..Can::default() },
         });
     }
     all
@@ -95,6 +115,10 @@ pub struct World {
     /// Names of the pages that were opened, in order.
     pub opened: Vec<String>,
     pub pictures: usize,
+    /// Nothing tells whether a silent window shows a password.
+    pub unchecked: bool,
+    /// Nothing tells where the cursor is.
+    pub lost: bool,
     /// How many looks fail, as while a browser changes pages, and how many do so after each press.
     pub blind: usize,
     pub blind_after: usize,
@@ -153,6 +177,9 @@ impl Screen for Desk {
                 return Err(ScreenError::Failed("the window could not be read (0x80004005)".into()));
             }
             let (window, page) = w.page(id)?;
+            if page.silent {
+                return Err(ScreenError::Failed("the window could not be read (0x80004005)".into()));
+            }
             let mut h = std::collections::hash_map::DefaultHasher::new();
             format!("{window:?}{:?}", page.els).hash(&mut h);
             Ok(Snapshot { window: window.clone(), elements: page.els.clone(), took_ms: 1, fingerprint: h.finish() })
@@ -161,7 +188,23 @@ impl Screen for Desk {
     fn picture(&mut self, id: WindowId) -> Result<String, ScreenError> {
         self.with(|w| {
             w.pictures += 1;
+            if w.unchecked && w.page(id)?.1.silent {
+                return Err(ScreenError::Refused(UNCHECKED.into()));
+            }
             if w.page(id)?.1.picture { Ok(PICTURE.into()) } else { Err(ScreenError::Failed("there is no picture of this".into())) }
+        })
+    }
+    fn picture_unchecked(&mut self, _: WindowId) -> Result<String, ScreenError> {
+        Ok(PICTURE.into())
+    }
+    fn spot(&mut self, _: WindowId, x: u32, y: u32) -> Option<(i32, i32)> {
+        Some((x as i32, y as i32))
+    }
+    fn under(&mut self, id: WindowId, at: (i32, i32)) -> Option<Element> {
+        let name = self.with(|w| Some(w.page(id).ok()?.1.under.iter().find(|u| u.0.abs_diff(at.0 as u32) < 40 && u.1.abs_diff(at.1 as u32) < 30)?.2.clone()))?;
+        Some(Element {
+            id: 0, role: Role::Button, name, automation_id: String::new(), help: String::new(), in_dialog: false, web: false, rect: Rect::default(), enabled: true, focused: false,
+            password: false, filled: false, on: None, can: Can::default(),
         })
     }
     fn act(&mut self, id: WindowId, action: &Action, way: Way) -> Result<Done, ScreenError> {
@@ -172,6 +215,11 @@ impl Screen for Desk {
                     if !page.els.iter().any(|e| e.id == element.id && e.name == element.name) {
                         return Err(ScreenError::Stale);
                     }
+                    // A switch goes over when it is pressed.
+                    if let Some(on) = w.windows.iter().find(|x| x.0.id == id).map(|x| x.1.clone()).and_then(|n| w.pages.get_mut(&n)?.els.iter_mut().find(|e| e.id == element.id)?.on.as_mut()) {
+                        *on = !*on;
+                    }
+                    let page = w.page(id)?.1;
                     let (leads, after) = (page.leads.get(&element.id).cloned(), w.blind_after);
                     w.blind = after;
                     if let Some((to, new)) = leads {
@@ -179,7 +227,23 @@ impl Screen for Desk {
                     }
                     format!("press {}", element.name)
                 }
-                Action::Type { element, text, .. } => format!("type {text} in {}", element.as_ref().map_or("the focus", |e| &e.name)),
+                Action::At { x, y, .. } => {
+                    let to = w.page(id)?.1.spots.iter().find(|s| s.0.abs_diff(*x) < 40 && s.1.abs_diff(*y) < 30).map(|s| s.2.clone());
+                    if let Some(to) = to {
+                        w.show(&to, false);
+                    }
+                    format!("at {x} {y}")
+                }
+                Action::Type { element: None, .. } if w.lost => return Err(ScreenError::Refused(UNKNOWN_FOCUS.into())),
+                Action::Blind { text, keys } => format!("blind {text}{keys}"),
+                Action::Type { element, text, .. } => {
+                    // As on a real screen: a field shows that it holds something, not what.
+                    let name = w.windows.iter().find(|x| x.0.id == id).map(|x| x.1.clone()).ok_or(ScreenError::Closed)?;
+                    if let Some(e) = element.as_ref().and_then(|t| w.pages.get_mut(&name)?.els.iter_mut().find(|e| e.id == t.id)) {
+                        e.filled = !text.is_empty();
+                    }
+                    format!("type {text} in {}", element.as_ref().map_or("the focus", |e| &e.name))
+                }
                 Action::Scroll { notches, .. } => {
                     let to = w.page(id)?.1.scroll.clone();
                     if !to.is_empty() && *notches > 0 {
@@ -189,19 +253,20 @@ impl Screen for Desk {
                 }
                 Action::Keys { keys } => format!("keys {keys}"),
                 Action::Launch { app } => {
-                    let to = w.pages.iter().find(|p| p.1.app.eq_ignore_ascii_case(app)).map(|p| p.0.clone());
+                    // Of several pages of one program, it begins with the one whose address is "home".
+                    let to = w.pages.iter().filter(|p| p.1.app.eq_ignore_ascii_case(app)).max_by_key(|p| p.1.address == "home").map(|p| p.0.clone());
                     if let Some(to) = to {
                         w.show(&to, true);
                     }
                     format!("launch {app}")
                 }
-                Action::Go { to } => {
+                Action::Go { to, browser } => {
                     // The longest address that fits: a page of a site before its front page.
                     let page = w.pages.iter().filter(|p| !p.1.address.is_empty() && p.1.address.split('~').all(|part| to.to_lowercase().contains(part.trim()))).max_by_key(|p| p.1.address.len()).map(|p| p.0.clone());
                     if let Some(page) = page {
                         w.show(&page, false);
                     }
-                    format!("go {to}")
+                    format!("go {to}{}", if browser.is_empty() { String::new() } else { format!(" in {browser}") })
                 }
                 Action::Activate { window } => {
                     if let Some(i) = w.windows.iter().position(|x| x.0.id == *window) {

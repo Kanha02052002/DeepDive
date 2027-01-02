@@ -631,6 +631,10 @@ pub fn draw_item(c: &mut Canvas, item: &Item, at: R, alpha: f32, theme: &Theme, 
             if hover > 0.0 {
                 c.round(at.grow(-px(1.0) * press), radius, col(if hc { Role::Accent } else { Role::Button }), alpha * hover);
             }
+            if let Some(rows) = icons::dots(*icon) {
+                let cell = grid(at, press);
+                return dots(c, &rows, cell, ink, alpha);
+            }
             let z = (at.w * 0.5).round().max(px(16.0));
             icons::draw(c, *icon, R::new(at.x + ((at.w - z) / 2.0).round(), at.y + ((at.h - z) / 2.0).round(), z, z), ink, alpha);
         }
@@ -717,13 +721,27 @@ fn float(c: &mut Canvas, at: R, round: f32, back: [u8; 3], theme: &Theme, scale:
 /// An arrow up, 7 by 9, a number for each row.
 const UP: [u8; 9] = [0b0001000, 0b0011100, 0b0111110, 0b1101011, 0b0001000, 0b0001000, 0b0001000, 0b0001000, 0b0001000];
 
-/// The button that sends, in the same dots as the pointer: 15 by 15 of them, with stepped corners.
-fn send(c: &mut Canvas, at: R, on: f32, hover: f32, press: f32, theme: &Theme, alpha: f32) {
-    let (hc, side) = (theme.high_contrast, (at.w * 0.94).round() - 2.0 * press);
+/// The 15 by 15 dots of a button: where some of them are.
+fn grid(at: R, press: f32) -> impl Fn(f32, f32, f32, f32) -> R {
+    let side = (at.w * 0.94).round() - 2.0 * press;
     let (x0, y0) = (at.x + (at.w - side) / 2.0, at.y + (at.h - side) / 2.0);
     // Every edge lies on a whole pixel, so that no lines show between the dots.
-    let edge = |from: f32, n: f32| (from + side * n / 15.0).round();
-    let cell = |x: f32, y: f32, w: f32, h: f32| R::new(edge(x0, x), edge(y0, y), edge(x0, x + w) - edge(x0, x), edge(y0, y + h) - edge(y0, y));
+    let edge = move |from: f32, n: f32| (from + side * n / 15.0).round();
+    move |x: f32, y: f32, w: f32, h: f32| R::new(edge(x0, x), edge(y0, y), edge(x0, x + w) - edge(x0, x), edge(y0, y + h) - edge(y0, y))
+}
+
+/// A sign of 7 by 9 dots in the middle of a button.
+fn dots(c: &mut Canvas, rows: &[u8; 9], cell: impl Fn(f32, f32, f32, f32) -> R, ink: [u8; 3], alpha: f32) {
+    for (j, row) in rows.iter().enumerate() {
+        for i in (0..7).filter(|i| row >> (6 - i) & 1 == 1) {
+            c.square(cell(4.0 + i as f32, 3.0 + j as f32, 1.0, 1.0), ink, alpha);
+        }
+    }
+}
+
+/// The button that sends, in the same dots as the pointer: 15 by 15 of them, with stepped corners.
+fn send(c: &mut Canvas, at: R, on: f32, hover: f32, press: f32, theme: &Theme, alpha: f32) {
+    let (hc, cell) = (theme.high_contrast, grid(at, press));
     let (full, words) = (theme.mark(), theme.get(Role::Text));
     let back = mix(mix(theme.get(Role::Button), full, on), words, 0.12 * hover * (1.0 - press));
     let on_full = theme.get(if full == theme.get(Role::Accent) { Role::OnAccent } else { Role::Back });
@@ -734,11 +752,7 @@ fn send(c: &mut Canvas, at: R, on: f32, hover: f32, press: f32, theme: &Theme, a
             c.square(cell(1.0, 1.0, 13.0, 13.0), back, alpha * (1.0 - on));
         }
     }
-    for (j, row) in UP.iter().enumerate() {
-        for i in (0..7).filter(|i| row >> (6 - i) & 1 == 1) {
-            c.square(cell(4.0 + i as f32, 3.0 + j as f32 - press, 1.0, 1.0), ink, alpha);
-        }
-    }
+    dots(c, &UP, |x, y, w, h| cell(x, y - press, w, h), ink, alpha);
 }
 
 /// Three rows of dots that fill up from the left.

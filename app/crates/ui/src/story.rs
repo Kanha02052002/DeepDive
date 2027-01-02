@@ -85,6 +85,18 @@ pub enum View {
     Jobs,
 }
 
+/// True for typed words that mean DeepDive itself should end. While it works, "stop DeepDive" is about the work.
+pub fn leaves(said: &str, busy: bool) -> bool {
+    let low = said.to_lowercase().replace("deep dive", "deepdive");
+    let all: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !matches!(*w, "" | "please" | "now" | "the")).collect();
+    match all.as_slice() {
+        ["stop", "deepdive"] => !busy,
+        ["quit" | "exit" | "close" | "end", "deepdive"] | ["shut" | "close", "down", "deepdive"] | ["shut" | "close", "deepdive", "down"] => true,
+        ["turn" | "switch", "off", "deepdive"] | ["turn" | "switch", "deepdive", "off"] => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Open,
@@ -755,6 +767,17 @@ pub fn shortcut_words(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_that_end_deepdive() {
+        for said in ["quit DeepDive", "Stop deep dive.", "please turn off DeepDive", "shut DeepDive down now", "close the DeepDive"] {
+            assert!(leaves(said, false), "{said}");
+        }
+        for said in ["stop", "stop the music", "close Notepad", "open DeepDive", "close the deepdive folder", "what is DeepDive", ""] {
+            assert!(!leaves(said, false), "{said}");
+        }
+        assert!(!leaves("stop DeepDive", true) && leaves("quit DeepDive", true));
+    }
 
     #[test]
     fn a_preview_can_be_carried_out_once() {

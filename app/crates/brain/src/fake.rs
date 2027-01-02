@@ -215,7 +215,7 @@ impl Screen for Desk {
                 Action::Scroll { notches, .. } => format!("scroll {notches}"),
                 Action::Activate { window } => format!("activate {window}"),
                 Action::Launch { app } => format!("launch {app}"),
-                Action::Go { to } => format!("go {to}"),
+                Action::Go { to, .. } => format!("go {to}"),
                 Action::OpenFile { path } => format!("file {path}"),
                 Action::OpenFolder { path } => format!("folder {path}"),
                 Action::Reveal { path } => format!("reveal {path}"),

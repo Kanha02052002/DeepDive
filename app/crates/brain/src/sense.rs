@@ -341,7 +341,7 @@ pub fn tidy(raw: &str) -> String {
 /// Any plain way of saying stop.
 pub fn stops(text: &str) -> Option<Stop> {
     const BEFORE: &[&str] = &["hold on", "wait", "no", "oh", "hey", "please", "ok", "okay", "um", "uh", "actually", "just"];
-    const AFTER: &[&str] = &["right now", "now", "please", "it", "that", "this", "everything", "all of it", "doing that", "there"];
+    const AFTER: &[&str] = &["right now", "now", "please", "it", "that", "this", "everything", "all of it", "doing that", "there", "deepdive", "deep dive"];
     let said = key(text);
     let (mut s, mut held) = (said.as_str(), false);
     while let Some((word, rest)) = lead(s, BEFORE) {

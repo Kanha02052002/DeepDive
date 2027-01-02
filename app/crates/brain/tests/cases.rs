@@ -258,6 +258,8 @@ impl Screen for Desk {
                     }
                     format!("press {}", element.name)
                 }
+                Action::Blind { text, keys } => format!("blind {text}{keys}"),
+                Action::At { x, y, .. } => format!("at {x} {y}"),
                 Action::Click { element, click } => format!("{} {}", match click { Click::Right => "right-click", Click::Double => "double-click", Click::Left => "press" }, element.name),
                 Action::Type { element: Some(e), text, append } => {
                     if let Some(f) = w.windows.iter_mut().find(|w| w.0.id == id).and_then(|w| w.1.iter_mut().find(|x| x.id == e.id)) {
@@ -286,7 +288,7 @@ impl Screen for Desk {
                     }
                     format!("launch {app}")
                 }
-                Action::Go { to } => {
+                Action::Go { to, .. } => {
                     change = false;
                     w.add_window(if to.starts_with("http") { "chrome" } else { "explorer" }, &format!("page {}", w.next_window), &[], true);
                     format!("go {to}")

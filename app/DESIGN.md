@@ -76,6 +76,28 @@
     of another one goes on from there. What leaves goes with the edge it stood at, what comes waits until there is room for it.
     The settings blend from a picture of the window before the change, which is only kept meanwhile. No frame may do more than a
     fifth of a change (`stage.rs`, `nothing_jumps_from_one_state_to_the_next`); `examples/film.rs` draws the frames.
+24. **A sentence is no name:** "open WhatsApp and send a message to Anna" is an app and a wish, so all of it goes to the planning
+    model, and files are never searched for a name made of a sentence. Without a planning model the app is opened and the rest is
+    said to be left. Before anything is sent, the question shows the words that were typed and the field they are in. An answer
+    that says "sent" goes back to the model once when no step has sent anything (`route.rs`).
+25. **A window that gives errors is read in parts** (`screen/snap.rs`, `in_parts`): when Windows cannot hand over all controls at
+    once, each branch is asked for by itself, for at most 2.5 seconds, and only the ones that fail are left out. The log says
+    how many.
+26. **By the picture, when nothing else is left** (`deep.rs`, `run.rs` `by_picture`, `screen/picture.rs`): a planning model that
+    understands pictures gets one of that window and answers with a place in thousandths of its width and height ("point"), or
+    with words for where the cursor is ("write"). Going by the picture is asked about once in each window, sending and deleting every time.
+    Before a click the window is asked what is at that place, and that name counts for the safety rules. The click is refused
+    when it looks different there by then. When it cannot be found out whether a password is on show, the person is asked
+    before the picture goes to the model; when it is certain that one is, there is no picture. A picture that did not change
+    after a step is reported to the model.
+27. **The text cursor is a block of 18 dots** (`ui/cursor.rs`): a field keeps room for it after the last letter, because Windows'
+    own cursor stands on that letter once the field is full. Each dot has its own spring. The wave stops after about twelve seconds of
+    quiet, so that a field nobody uses costs nothing. Letters are never covered.
+28. **NVIDIA NIM** (`Kind::Nvidia`, `service.rs`): writing goes to `/v1/chat/completions`, decisions to `/v1/systemone`. Its public
+    list says which models only decide. Nemotron 3.5 Super thinks at "high" unless told otherwise, so it is asked for "low" when
+    it plans and "none" when it picks. The page for adding it says that its terms forbid personal data.
+29. **Stop DeepDive** ends the program: in the bar's menu, in the settings, in the icon's menu, and typed ("quit DeepDive"). While
+    something runs, "stop DeepDive" only stops that. Spoken words never end the program, because they can be misheard.
 
 ## What each crate offers the others
 

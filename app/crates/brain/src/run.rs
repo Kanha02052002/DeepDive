@@ -1,6 +1,7 @@
 //! The run loop: look, choose, check, ask, act, wait, and look again.
 
 use crate::choose::{self, by_words, candidates, describe, label, options_for_model, shortlist, How, Pick, MIN_CONFIDENCE};
+use crate::guide;
 use crate::hub::{lock, unsure, Job, Last, Rejected, Request, Said, Shared, Task, Waiting, FRONT, MOST_JOBS};
 use crate::know::{self, Ask, With};
 use crate::log::{now_ms, safe_name, HistoryRow, Log};
@@ -119,6 +120,14 @@ struct Run<'a> {
     acted: bool,
     /// The question was asked again because the screen changed meanwhile.
     asked_again: bool,
+    /// What this run typed last, where, and into which window.
+    wrote: Option<(WindowId, String)>,
+    /// The window whose controls gave no answer, so that nobody waits for them again and again.
+    unread: Option<WindowId>,
+    /// The person said yes to pictures of this window although it could not be checked for a password.
+    unchecked: Option<WindowId>,
+    /// The person said yes to going by the picture in this window, so not every place is asked about.
+    by_sight: Option<WindowId>,
     row: HistoryRow,
     lines: Vec<String>,
     number: u32,
@@ -210,7 +219,7 @@ impl Worker {
     fn start<'a>(&'a mut self, job: &Arc<Job>, mode: Mode, from: deepdive_types::From, said: &str) -> Run<'a> {
         let sh = self.sh.clone();
         Run {
-            w: self, sh, job: job.clone(), mode, from, tag: String::new(), said: said.into(), window: None, back: vec![], gone: false, ahead: None, hold: false, fell_back: false, acted: false, asked_again: false,
+            w: self, sh, job: job.clone(), mode, from, tag: String::new(), said: said.into(), window: None, back: vec![], gone: false, ahead: None, hold: false, fell_back: false, acted: false, asked_again: false, wrote: None, unread: None, unchecked: None, by_sight: None,
             row: HistoryRow::default(), lines: vec![], number: 0, last: true,
         }
     }
@@ -850,6 +859,11 @@ impl Run<'_> {
                 Err(Fault::Fail("not_found", why)) if step.kind == Kind::Open || step.search || step.kind == Kind::Press && (step.strict || !step.plain || words(&step.target).len() > 3) => {
                     // "Open my resume" is a file, not an app.
                     if step.kind == Kind::Open {
+                        // "WhatsApp so that I can write to Anna" is an app and a wish, and no name of a file.
+                        if self.person() && self.planner().is_ok() && route::goes_on(&step.target, &self.w.screen.apps()).is_some() {
+                            let rest: Vec<String> = [raw].into_iter().chain(todo.into_iter().map(|t| t.0)).collect();
+                            return self.plan(&rest.join(", then "));
+                        }
                         if let Some(s) = Some(steps::parse(&format!("where is my {}", step.target))).filter(|s| s.find.is_some() && self.person()) {
                             self.note(format!("{why} Looking for a file with that name."));
                             match self.find_file(&s) {
@@ -1040,16 +1054,21 @@ impl Run<'_> {
 
     /// Asks the model, and the one on this computer when that fails for any reason.
     fn chat(&mut self, m: &Arc<dyn Model>, messages: Vec<Message>, most: u32, plans: bool, piece: impl FnMut(&str) + Clone + Send + 'static) -> Result<String, Fault> {
+        self.chat_held(m, messages, None, most, plans, piece)
+    }
+
+    /// The same, with the answer held to a schema.
+    fn chat_held(&mut self, m: &Arc<dyn Model>, messages: Vec<Message>, shape: Option<serde_json::Value>, most: u32, plans: bool, piece: impl FnMut(&str) + Clone + Send + 'static) -> Result<String, Fault> {
         let spare = self.spare(m).filter(|s| s.skills().plans || !plans);
         if let Some(s) = spare.as_ref().filter(|_| self.fell_back) {
-            return self.chat_with(s, messages, most, piece);
+            return self.send_to(s, messages, shape, most, piece);
         }
-        match (self.chat_with(m, messages.clone(), most, piece.clone()), spare) {
+        match (self.send_to(m, messages.clone(), shape.clone(), most, piece.clone()), spare) {
             (Err(Fault::Fail("model", why)), Some(s)) => {
                 self.fell_back = true;
                 let guess = if s.skills().plans { String::new() } else { format!(" It is small and often wrong. {CHECK}") };
                 self.problem(format!("{why}. Using the model on this computer instead.{guess}"));
-                self.chat_with(&s, messages, most, piece)
+                self.send_to(&s, messages, shape, most, piece)
             }
             (Err(Fault::Fail("model", why)), None) if plans && self.spare(m).is_some() => {
                 fail("model", format!("{why}. The model on this computer is too small to do whole tasks, so name each step, for example: open Notepad, then type \"hello\"."))
@@ -1058,20 +1077,28 @@ impl Run<'_> {
         }
     }
 
-    fn chat_with(&self, m: &Arc<dyn Model>, mut messages: Vec<Message>, most: u32, mut piece: impl FnMut(&str) + Send + 'static) -> Result<String, Fault> {
+    fn chat_with(&self, m: &Arc<dyn Model>, messages: Vec<Message>, most: u32, piece: impl FnMut(&str) + Send + 'static) -> Result<String, Fault> {
+        self.send_to(m, messages, None, most, piece)
+    }
+
+    fn send_to(&self, m: &Arc<dyn Model>, mut messages: Vec<Message>, shape: Option<serde_json::Value>, most: u32, mut piece: impl FnMut(&str) + Send + 'static) -> Result<String, Fault> {
         if !m.skills().sees {
             messages.iter_mut().for_each(|m| m.picture.clear());
         }
         self.state(State::Thinking);
         let (m, job) = (m.clone(), self.job.clone());
         let out = self.sh.aside(&self.job, move || {
-            m.chat(&messages, most, &mut |p| {
+            let mut each = |p: &str| {
                 if job.stopped() {
                     return false;
                 }
                 piece(p);
                 true
-            })
+            };
+            match &shape {
+                Some(s) => m.chat_as(&messages, most, s, &mut each),
+                None => m.chat(&messages, most, &mut each),
+            }
         });
         match out {
             None => Err(Fault::Stopped),
@@ -1126,8 +1153,18 @@ impl Run<'_> {
         Ok(None)
     }
 
+    /// Is the window about what is asked, although the question does not say so? It is only looked into for the person, when the
+    /// model that will see it is on this computer, and when its title already has something to do with the question. Two things in
+    /// common are needed, because one may be there by chance.
+    fn shows(&mut self, question: &str) -> bool {
+        if !self.person() || !self.planner().is_ok_and(|m| m.skills().local) || know::shared(question, self.window.iter().map(|w| w.title.as_str())) == 0 {
+            return false;
+        }
+        self.glance().is_ok_and(|s| know::shared(question, std::iter::once(s.window.title.as_str()).chain(s.elements.iter().filter(|e| !e.password).map(|e| e.name.as_str()))) >= 2)
+    }
+
     fn answer(&mut self, question: &str) -> Result<Option<String>, Fault> {
-        if !know::on_screen(question) || self.window.is_none() {
+        if self.window.is_none() || !know::on_screen(question) && !self.shows(question) {
             return self.answer_plainly(question);
         }
         // One that is only switched off is worth saying so; without any, a search is the next best thing.
@@ -1136,16 +1173,22 @@ impl Run<'_> {
         self.state(State::Thinking);
         let snap = self.glance()?;
         let (sh, id) = (self.sh.clone(), self.job.id);
-        let mut messages = plan::ask_about(question, &snap);
+        let guided = m.guided();
+        let (mut messages, shape) = if guided { guide::about(question, &snap) } else { (plan::ask_about(question, &snap), serde_json::Value::Null) };
         if m.skills().sees && self.person() && page::bare(&snap) {
             messages[1].picture = self.picture(&*m).unwrap_or_default();
         }
-        let out = self.chat(&m, messages, 500, false, move |p| {
-            // Models also call with nothing to say, only so that they can be stopped.
-            if !p.is_empty() {
-                sh.emit(Event::Reply { job: id, text: p.into(), last: false });
-            }
-        });
+        let out = if guided {
+            // It comes as JSON, so nothing can be shown before it is complete.
+            self.chat_held(&m, messages, Some(shape), 500, false, |_| {}).map(|a| guide::said(&a)).inspect(|text| sh.emit(Event::Reply { job: id, text: text.clone(), last: false }))
+        } else {
+            self.chat(&m, messages, 500, false, move |p| {
+                // Models also call with nothing to say, only so that they can be stopped.
+                if !p.is_empty() {
+                    sh.emit(Event::Reply { job: id, text: p.into(), last: false });
+                }
+            })
+        };
         // The end is always announced, so nothing keeps waiting for more.
         self.sh.emit(Event::Reply { job: self.job.id, text: String::new(), last: true });
         let text = out?;
@@ -1217,6 +1260,10 @@ impl Run<'_> {
         if self.job.stopped() {
             return Err(Fault::Stopped);
         }
+        // In a window that gives no answer there is no control to go by.
+        if step.spot.is_some() || step.here || step.planned && matches!(step.kind, Kind::Keys | Kind::Scroll) && self.unread.is_some_and(|u| self.window.as_ref().is_some_and(|w| w.id == u)) {
+            return self.by_picture(step);
+        }
         match step.kind {
             Kind::Open => self.open(step),
             Kind::Switch => self.switch(step),
@@ -1268,7 +1315,8 @@ impl Run<'_> {
 
     fn snapshot(&mut self) -> Result<Snapshot, Fault> {
         let id = self.may_read()?;
-        let end = Instant::now() + self.sh.limits.settle;
+        let known = self.unread.take() == Some(id);
+        let end = Instant::now() + if known { Duration::ZERO } else { self.sh.limits.settle };
         let mut look = self.w.screen.snapshot(id);
         // A browser cannot be read for a moment while one page makes room for the next.
         while matches!(look, Err(ScreenError::Failed(_))) && Instant::now() < end {
@@ -1286,7 +1334,10 @@ impl Run<'_> {
                 Ok(s)
             }
             Err(ScreenError::Closed) => fail("closed", "The window has closed."),
-            Err(e) => fail("screen", format!("The window could not be read: {e}.")),
+            Err(e) => {
+                self.unread = Some(id);
+                fail("screen", format!("The window could not be read: {e}."))
+            }
         }
     }
 
@@ -1602,6 +1653,9 @@ impl Run<'_> {
             if step.kind == Kind::Type && el.filled && (step.replace || self.w.typed_in.as_ref() != Some(&place)) {
                 doubts.push(if step.replace { "it already has text, and this replaces it" } else { "it already has text, and this adds to it" }.into());
             }
+            if step.kind == Kind::Press && words(&label(&el)).iter().any(|w| w == "send") {
+                doubts.extend(self.written(snap.window.id));
+            }
             let origin = Origin { exact: how == How::Exact, derived: self.derived(step, Some(&el)), follows: self.follows(step, Some(&el)) };
             let verdict = safety::check(step, Some(&el), &self.app(), &self.rules(), &origin);
             if self.job.stopped() {
@@ -1640,10 +1694,140 @@ impl Run<'_> {
             let went = self.act(step, Some(&el), action, &past, &snap)?;
             if step.kind == Kind::Type {
                 self.w.typed_in = Some(place);
+                self.wrote = Some((snap.window.id, format!("\"{}\" into {}", tame(&step.text, 200), describe(&el))));
             }
             return Ok(went);
         }
         fail("not_approved", "Not done: you did not approve it.")
+    }
+
+    /// What was typed in this window last, for a question about sending it.
+    fn written(&self, window: WindowId) -> Option<String> {
+        self.wrote.as_ref().filter(|w| w.0 == window).map(|w| format!("the last thing typed here was {}", w.1))
+    }
+
+    /// A step in a window whose controls cannot be read. What is pressed is only known from a picture, so the person is always
+    /// shown the place and asked first.
+    fn by_picture(&mut self, step: &Step) -> Result<Went, Fault> {
+        let id = self.may_read()?;
+        if self.job.background {
+            return fail("needs_front", "Not done: this window can only be used in front.");
+        }
+        self.hold_window()?;
+        let at = match step.spot {
+            Some((x, y)) => match self.w.screen.spot(id, x, y) {
+                Some(at) => Some(at),
+                None => return fail("closed", "The window has closed."),
+            },
+            None => None,
+        };
+        let rect = at.map_or(Rect::default(), |(x, y)| Rect { x: x - 14, y: y - 14, w: 28, h: 28 });
+        // Asked about one place, many a window that does not list its controls still answers. That counts more than the picture.
+        let real = at.and_then(|at| self.w.screen.under(id, at)).filter(|e| !e.password && !label(e).is_empty());
+        let el = Element {
+            id: 0, role: if step.here { Role::Field } else { Role::Button }, name: step.target.clone(), automation_id: String::new(), help: String::new(), in_dialog: false, web: false, rect, enabled: true, focused: step.here,
+            password: false, filled: false, on: None, can: Can::default(),
+        };
+        let name = tame(&step.target, 60);
+        let other = real.as_ref().map(|e| tame(&label(e), 60)).filter(|n| {
+            let (a, b) = (words(n), words(&name));
+            !a.iter().any(|w| b.contains(w))
+        });
+        let what = match step.kind {
+            Kind::Press => format!("press \"{name}\""),
+            Kind::Type => format!("type \"{}\" where the cursor is", tame(&step.text, 200)),
+            Kind::Keys => format!("press {}", step.keys),
+            _ => format!("scroll {}", if step.notches < 0 { "up" } else { "down" }),
+        };
+        let mut doubts = vec![];
+        if step.spot.is_some() && self.by_sight != Some(id) {
+            doubts.push("the buttons of this window cannot be read, so I go by a picture and this place may be a little off. See where the pointer is. After a yes I press other places in it too, and ask again before anything is sent or deleted".into());
+        }
+        if let Some(o) = &other {
+            doubts.push(format!("the window itself calls this place \"{o}\""));
+        }
+        let is_send = |n: &str| words(n).iter().any(|w| w == "send");
+        let sends = step.kind == Kind::Keys && step.keys.ends_with("enter") || step.kind == Kind::Press && (is_send(&step.target) || other.as_deref().is_some_and(is_send));
+        if sends {
+            doubts.extend(self.written(id));
+        }
+        let el = Some(el).filter(|_| matches!(step.kind, Kind::Press | Kind::Type));
+        // Once there was a yes to going by the picture, only what the usual rules ask about is asked about.
+        let derived = if step.spot.is_some() { None } else { el.as_ref().and_then(|e| self.derived(step, Some(e))) };
+        let origin = Origin { derived, ..Origin::default() };
+        let mut verdict = safety::check(step, el.as_ref(), &self.app(), &self.rules(), &origin);
+        if let Some(e) = real.as_ref().filter(|_| verdict == Verdict::Allow) {
+            verdict = safety::check(step, Some(e), &self.app(), &self.rules(), &origin);
+        }
+        self.row.control = name.clone();
+        if let Some(e) = el.as_ref().filter(|_| at.is_some()) {
+            self.sh.emit(Event::Chose { job: self.job.id, what: format!("\"{name}\""), sure: None });
+            self.point(e, &what);
+        }
+        match self.permitted(verdict, &what, doubts)? {
+            Allowed::Shown => return Ok(Went::Shown),
+            Allowed::No => return fail("not_approved", "Not done: you did not approve it."),
+            _ => {}
+        }
+        if at.is_some() {
+            self.by_sight = Some(id);
+            self.pointer_arrives()?;
+        }
+        let action = match (step.kind, step.spot) {
+            (Kind::Press, Some((x, y))) => Action::At { x, y, click: step.click },
+            (Kind::Type, _) => Action::Type { element: None, text: step.text.clone(), append: true },
+            (Kind::Keys, _) => Action::Keys { keys: step.keys.clone() },
+            _ => Action::Scroll { element: None, notches: step.notches },
+        };
+        if !self.sh.claim(&self.job, FRONT, |_| {}) || self.job.stopped() {
+            return Err(Fault::Stopped);
+        }
+        self.log_begin();
+        self.state(State::Acting);
+        let mut result = self.w.screen.act(id, &action, Way::Front);
+        self.sh.give_back(&self.job, FRONT);
+        if matches!(&result, Err(ScreenError::Refused(why)) if why == UNKNOWN_FOCUS) {
+            let reason = format!("{} does not tell where its cursor is, so I cannot check what this goes into. Look where the cursor is", tame(&self.app(), 40));
+            if !self.ask(format!("{} all the same?", capital(&what)), reason)? {
+                return fail("not_approved", "Not done: you did not approve it.");
+            }
+            if !self.sh.claim(&self.job, FRONT, |_| {}) || self.job.stopped() {
+                return Err(Fault::Stopped);
+            }
+            self.state(State::Acting);
+            result = self.w.screen.act(id, &Action::Blind { text: step.text.clone(), keys: step.keys.clone() }, Way::Front);
+            self.sh.give_back(&self.job, FRONT);
+        }
+        self.w.seen = None;
+        self.w.typed_in = None;
+        let past = what.replacen("press", "pressing", 1).replacen("type", "typing", 1);
+        let undo = match result {
+            Ok(done) => done.undo,
+            Err(ScreenError::Stale) => return fail("failed", "Not done: it looks different there by now."),
+            Err(ScreenError::Unknown(why)) => {
+                self.journal(step, None, &past, None);
+                self.log_end("unknown", "unknown");
+                return fail("unknown", format!("{} may or may not have worked: {why}. I will not repeat it; please look for yourself.", capital(&past)));
+            }
+            Err(e @ (ScreenError::Refused(_) | ScreenError::Blocked)) => return fail("refused", format!("Not done: {e}.")),
+            Err(e) => return fail("failed", format!("Not done: {e}.")),
+        };
+        self.acted = true;
+        if step.kind != Kind::Scroll {
+            self.journal(step, None, &past, undo);
+        }
+        if step.kind == Kind::Type {
+            self.wrote = Some((id, format!("\"{}\"", tame(&step.text, 200))));
+        }
+        // Nothing tells when it has reacted, so it gets a moment.
+        self.state(State::Waiting);
+        self.sh.nap(&self.job, self.sh.limits.twice * 15);
+        if self.job.stopped() {
+            self.log_end("unknown", "stopped");
+            return Err(Fault::Stopped);
+        }
+        self.log_end("done", "");
+        Ok(Went::Done)
     }
 
     fn remember_refusal(&self, step: &Step, refused: bool) {
@@ -1727,7 +1911,9 @@ impl Run<'_> {
         let focused = snap.elements.iter().find(|e| e.focused).cloned();
         let what = if step.kind == Kind::Keys { format!("press {}", step.target) } else { format!("scroll {}", if step.notches < 0 { "up" } else { "down" }) };
         let verdict = safety::check(step, focused.as_ref(), &self.app(), &self.rules(), &Origin::default());
-        match self.permitted(verdict, &what, vec![])? {
+        // Enter may send what was typed, so it is said once more what that was.
+        let doubts = if step.keys.ends_with("enter") { self.written(snap.window.id).into_iter().collect() } else { vec![] };
+        match self.permitted(verdict, &what, doubts)? {
             Allowed::Shown => return Ok(Went::Shown),
             Allowed::No => return fail("not_approved", "Not done: you did not approve it."),
             Allowed::Yes => {}
@@ -2088,7 +2274,7 @@ impl Run<'_> {
         self.state(State::Acting);
         let way = if self.job.background { Way::Background } else { Way::Front };
         self.only_waits(step);
-        match self.w.screen.act(0, &Action::Go { to: step.text.clone() }, way) {
+        match self.w.screen.act(0, &Action::Go { to: step.text.clone(), browser: if website { web::browser(&self.said).into() } else { String::new() } }, way) {
             Ok(_) | Err(ScreenError::Unknown(_)) => {}
             Err(e) => return fail("failed", format!("Not done: {e}.")),
         }

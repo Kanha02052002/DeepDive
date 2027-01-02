@@ -248,6 +248,32 @@ fn on(site: &Site, query: &str) -> Option<Step> {
     if site.search.is_some() { searching(site, query) } else { google(&format!("{} on {}", unquote(query), site.names[0])) }
 }
 
+/// The browser the person named for it: "open gmail in chrome".
+pub fn browser(said: &str) -> &'static str {
+    let said = words(said);
+    let named = |n: &str| ["in", "on", "using", "with"].iter().any(|at| crate::words::has_run(&said, &words(&format!("{at} {n}"))));
+    [("google chrome", "chrome"), ("chrome", "chrome"), ("microsoft edge", "msedge"), ("edge", "msedge"), ("firefox", "firefox"), ("brave", "brave")].iter().find(|b| named(b.0)).map_or("", |b| b.1)
+}
+
+/// The well-known websites that a request names, also when one is a letter off: "gamil".
+pub fn named(said: &str) -> Vec<&'static str> {
+    let said = words(said);
+    let near = |n: &str| n.len() >= 5 && said.iter().any(|w| w.len().abs_diff(n.len()) <= 1 && w.chars().next() == n.chars().next() && crate::words::ratio(w, n) >= 0.8);
+    SITES.iter().map(|s| s.names[0]).filter(|n| !ordinary(n)).filter(|n| { let low = n.to_lowercase(); crate::words::has_run(&said, &words(&low)) || !low.contains(' ') && near(&low) }).collect()
+}
+
+pub const DRAFT: &str = "https://mail.google.com/mail/?view=cm";
+/// A mail that is written but not sent: Gmail opens it filled in.
+pub fn draft(to: &str, title: &str, text: &str) -> Option<Step> {
+    let fine = |c: char| c.is_ascii_alphanumeric() || ".@_+-".contains(c);
+    if to.matches('@').count() != 1 || !to.chars().all(fine) {
+        return None;
+    }
+    let (title, text): (String, String) = (title.chars().take(150).collect(), text.chars().take(1000).collect());
+    let shown = format!("open a draft to {to} in Gmail, \"{}\": \"{}\"", tame(&title, 80).replace('"', "'"), tame(&text, 300).replace('"', "'"));
+    step(shown.clone(), shown, format!("{DRAFT}&fs=1&to={}&su={}&body={}", encode(to), encode(&title), encode(&text)))
+}
+
 fn without_browser(s: &str) -> &str {
     let ends = [
         "in my browser", "in the browser", "in a browser", "in browser", "in a new tab", "in new tab", "in google chrome", "in chrome", "in edge", "in microsoft edge", "in firefox", "in brave",
