@@ -11,9 +11,20 @@ With a 1.2 GB model on a home PC (Qwen3.5 2B), it finished 21 of 36 whole tasks 
 There are two versions. The one in `app` is written in Rust and is the one to use. The first one, in Python, is kept
 further down for comparison.
 
-## Setting it up
+## Getting it
 
-There is no installer yet, so you build it. You need Windows 11, about 4 GB of disk space, and Git and Rust. Without them, open
+**[Download DeepDive for Windows](https://github.com/Kanha02052002/DeepDive/releases/latest/download/DeepDive-windows.zip)** (zip, about 1.3 GB, with the small model and the voices).
+
+1. Right-click the file, choose **Extract All**, and keep everything in the new `DeepDive` folder together.
+2. Open `deepdive-app.exe`. Windows may say it protected your PC, because DeepDive is not signed yet: choose **More info**, then **Run anyway**.
+3. For whole tasks, open Settings, Models, and set **Planning and answering** to **Included with DeepDive**. Until you choose a
+   model there, DeepDive only does steps you spell out.
+
+If the model or the voices do not start, install [Microsoft's Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+### Building it instead
+
+You need Windows 11, about 4 GB of disk space, and Git and Rust. Without them, open
 PowerShell, run these two lines, and open PowerShell again afterwards:
 
 ```powershell
@@ -46,14 +57,14 @@ winget install -e --id Rustlang.Rustup --source winget
    app\target\release\deepdive-app.exe
    ```
 
-4. For whole tasks, open Settings, Models, and set **Planning and answering** to **Included with DeepDive**. Until you choose a
-   model there, DeepDive only does steps you spell out.
+The model's setting is the same as in step 3 above. A build of your own has no voices yet; `tools/package.ps1` makes the complete
+folder, and a tag such as `v0.2.0` makes GitHub build and publish it (`.github/workflows/release.yml`).
 
 If a step goes wrong, [the website](https://kanha02052002.github.io/DeepDive/#get) lists the usual errors and what to do.
 
 ## Using it
 
-Open `app\target\release\deepdive-app.exe`. A small square of dots appears at the top of the screen. The dots show what it is doing: a ring that
+Open `deepdive-app.exe`. A small square of dots appears at the top of the screen. The dots show what it is doing: a ring that
 spreads while it waits, a wave while it listens, a grid that fills while it works, a question mark when it needs your yes, a check mark
 when it is done, an exclamation mark when something went wrong. Brackets or a scope instead of dots, and **Hide when idle**, are under Settings, Look.
 
@@ -173,7 +184,7 @@ them), `look` (how many controls were seen), `files` (each search and its best f
 files are in it, so read it before you send it to anyone. **Detailed logs** under Settings, History switches it off, and
 **Keep logs for** says when old days are deleted.
 
-From a terminal, `app\target\release\deepdive.exe --help` lists everything, including `look --json`, `history`, `doctor` and `mcp` for other
+From a terminal, `deepdive.exe --help` lists everything, including `look --json`, `history`, `doctor` and `mcp` for other
 AI agents. [app/docs/openjarvis.md](app/docs/openjarvis.md) explains OpenJarvis, [app/DESIGN.md](app/DESIGN.md) how it is built.
 
 ### Measured on a Ryzen 5 4600H with a GTX 1650
