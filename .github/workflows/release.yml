@@ -1,0 +1,35 @@
+# A tag such as v0.2.0 builds DeepDive from that commit, packs it, tries the zip and publishes it.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          cargo +stable-x86_64-pc-windows-gnu build --release --locked -p deepdive --manifest-path app\Cargo.toml
+      - name: Pack
+        run: .\tools\package.ps1 -Programs app\target\release -Out dist
+      - name: Show what is in it
+        run: Get-ChildItem dist\DeepDive -Recurse -File | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.FullName.Substring("$PWD\dist\".Length) }
+      - name: Try the zip
+        run: |
+          $to = "$env:RUNNER_TEMP\a new folder"
+          Expand-Archive dist\DeepDive-windows.zip $to
+          $env:DEEPDIVE_HOME = "$env:RUNNER_TEMP\settings"
+          $said = & "$to\DeepDive\deepdive.exe" doctor | Out-String
+          $said
+          # There is nobody at this computer's screen, so only the model's row counts.
+          if ($said -notmatch 'ok\s+model: .*') { throw 'The model did not answer.' }
+          exit 0
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist\DeepDive-windows.zip dist\DeepDive-windows.zip.sha256 --verify-tag --title "DeepDive $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file tools\release-notes.md

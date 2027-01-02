@@ -1,0 +1,25 @@
+DeepDive for Windows
+====================
+
+1. Keep everything in this folder together, for example in your Documents. If you can read this inside the zip,
+   close it and choose "Extract All" first.
+
+2. Open deepdive-app.exe. Windows may say "Windows protected your PC", because DeepDive is not signed yet.
+   Choose "More info", then "Run anyway". A small square of dots appears at the top of your screen.
+
+3. Press Ctrl+Shift+Space and type: how much space is left
+
+4. For whole tasks, press the word Preview in the bar, open Settings, then Models. Under "Planning and answering" choose
+   "Included with DeepDive". The app suggests a larger model there, but this small one is what we tested.
+
+5. DeepDive starts in Preview and only shows what it would do. Press the word Preview and choose Live when you want it
+   to really do things. It asks before it sends, deletes or pays. Pressing Esc twice stops it.
+
+If the model or the voices do not start, install Microsoft's Visual C++ runtime and open DeepDive again:
+https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+To remove DeepDive: choose Stop DeepDive in the same menu, then delete this folder, the folder .deepdive in your user
+folder, and the folder DeepDive in %LOCALAPPDATA%.
+
+Help, limits and benchmarks: https://kanha02052002.github.io/DeepDive/
+DeepDive is free under the MIT licence. The licences of what comes with it are in the folder "licences".
