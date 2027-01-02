@@ -4,12 +4,56 @@ Drives Windows apps from plain instructions, using a small model that runs on th
 It has the same goal as OpenAI's Skydive, which runs on Windows and macOS, but is a separate design:
 Skydive's internals are not public.
 
-There are two versions. The one in `bin` is written in Rust and is the one to use. The first one, in Python, is kept
+**Website, with pictures, benchmarks and limits: https://kanha02052002.github.io/DeepDive/**
+
+With a 1.2 GB model on a home PC (Qwen3.5 2B), it finished 21 of 36 whole tasks in our own test on a made-up desktop, one run each.
+
+There are two versions. The one in `app` is written in Rust and is the one to use. The first one, in Python, is kept
 further down for comparison.
+
+## Setting it up
+
+There is no installer yet, so you build it. You need Windows 11, about 4 GB of disk space, and Git and Rust. Without them, open
+PowerShell, run these two lines, and open PowerShell again afterwards:
+
+```powershell
+winget install -e --id Git.Git --source winget
+winget install -e --id Rustlang.Rustup --source winget
+```
+
+1. Get the code and build it. This took 11 minutes on a busy laptop. Microsoft's C++ tools are not needed.
+
+   ```powershell
+   git clone https://github.com/Kanha02052002/DeepDive.git
+   cd DeepDive
+   rustup toolchain install stable-x86_64-pc-windows-gnu
+   cargo +stable-x86_64-pc-windows-gnu build --release -p deepdive --manifest-path app\Cargo.toml
+   ```
+
+2. In the same folder, download the small model (1.2 GB) and llama.cpp, the program that runs it:
+
+   ```powershell
+   mkdir models, runtime -Force | Out-Null
+   curl.exe -L -o models\Qwen3.5-2B-Q4_K_M.gguf https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf
+   curl.exe -L -o llama.zip https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip
+   Expand-Archive llama.zip runtime -Force
+   ```
+
+3. Check it, then start it. Every row of the check should start with "ok"; "App: not running" is fine.
+
+   ```powershell
+   app\target\release\deepdive.exe doctor
+   app\target\release\deepdive-app.exe
+   ```
+
+4. For whole tasks, open Settings, Models, and set **Planning and answering** to **Included with DeepDive**. Until you choose a
+   model there, DeepDive only does steps you spell out.
+
+If a step goes wrong, [the website](https://kanha02052002.github.io/DeepDive/#get) lists the usual errors and what to do.
 
 ## Using it
 
-Open `bin\deepdive-app.exe`. A small square of dots appears at the top of the screen. The dots show what it is doing: a ring that
+Open `app\target\release\deepdive-app.exe`. A small square of dots appears at the top of the screen. The dots show what it is doing: a ring that
 spreads while it waits, a wave while it listens, a grid that fills while it works, a question mark when it needs your yes, a check mark
 when it is done, an exclamation mark when something went wrong. Brackets or a scope instead of dots, and **Hide when idle**, are under Settings, Look.
 
@@ -55,8 +99,8 @@ Things to say or type:
 | `go to Google and search for the chess club, and open its Instagram page as well` | the planning model works it out step by step: it looks, acts, reads the result and tells you briefly what it found |
 | `what's in the folder Movies`, then `open it` | lists what is in it; a folder you name and want opened opens without a question |
 
-Whole tasks like these two and questions about a window need a larger model, chosen under Settings, Models: Ollama,
-OpenRouter, LM Studio, llama.cpp, Hugging Face, anything with OpenAI's API, Anthropic, or OpenJarvis. Nothing read from the screen goes
+Whole tasks like these two and questions about a window need a model chosen under Settings, Models, **Planning and answering**.
+The small one on this computer works and keeps everything here, but fails more often (15 of our 36 test tasks). Larger ones can come from Ollama, OpenRouter, LM Studio, llama.cpp, Hugging Face, anything with OpenAI's API, Anthropic, or OpenJarvis. Nothing read from the screen goes
 to a model on the internet until you switch that on; a plain question goes to the model you chose either way. Keys are kept in
 `%LOCALAPPDATA%\DeepDive\keys.dat`, encrypted by Windows so that only your account on this computer can open it.
 
@@ -71,8 +115,8 @@ Some models, marked "cannot write", only pick from a list. They can choose what 
 It picks among unclear buttons and fields, and which skill fits a request. Planning stays with the other model.
 
 **When a model fails**, from any company and for any reason (no internet, no credit, a wrong name), DeepDive says why and goes on
-with the model on this computer. That one answers and picks controls, but is too small for whole tasks. Another local model can
-step in instead, under "When one of these fails".
+with the model on this computer. When it only steps in like this, it answers and picks controls but does not take over whole tasks;
+it does those when you choose it for **Planning and answering**. Another local model can step in instead, under "When one of these fails".
 
 It looks for files by name, not by what is in them, and not on a linked phone or in folders kept only in the cloud. Programs,
 scripts, shortcuts and installers it finds are only shown in their folder, never opened.
@@ -129,7 +173,7 @@ them), `look` (how many controls were seen), `files` (each search and its best f
 files are in it, so read it before you send it to anyone. **Detailed logs** under Settings, History switches it off, and
 **Keep logs for** says when old days are deleted.
 
-From a terminal, `bin\deepdive.exe --help` lists everything, including `look --json`, `history`, `doctor` and `mcp` for other
+From a terminal, `app\target\release\deepdive.exe --help` lists everything, including `look --json`, `history`, `doctor` and `mcp` for other
 AI agents. [app/docs/openjarvis.md](app/docs/openjarvis.md) explains OpenJarvis, [app/DESIGN.md](app/DESIGN.md) how it is built.
 
 ### Measured on a Ryzen 5 4600H with a GTX 1650
@@ -153,13 +197,10 @@ A person's voice (only computer voices so far, so accents are open), a real micr
 more than one monitor; screen readers. How the KittenTTS voices sound to a person: Windows' speech recogniser understood Grace, Iris and
 Martha word for word, or nearly, and Serena least.
 
-### Building it
+### Working on it
 
-```powershell
-cargo build --release -p deepdive --manifest-path app\Cargo.toml
-```
-
-Then copy `deepdive.exe` and `deepdive-app.exe` from `app\target\release` to `bin`, and the folder `skills` next to them. `cargo test --workspace` in `app` runs the tests.
+`cargo test --workspace` in `app` runs the tests. To keep the program somewhere else, copy `deepdive.exe` and `deepdive-app.exe` from
+`app\target\release` together with the folders `skills`, `models` and `runtime`.
 
 ## The Python version
 
@@ -194,7 +235,7 @@ reload and new tab.
 ## The window
 
 Double-click `DeepDive.pyw`. A bar opens at the bottom of the screen, and an icon appears near the clock.
-It starts the model itself and stops it again when you choose Quit from the icon's menu.
+It starts the model itself and stops it again when you choose Stop DeepDive (in the bar's menu, in Settings or in the icon's menu).
 
 - Hold **Ctrl+Shift+Space** and speak, or tap it to type. The microphone is open only while you hold the keys.
 - **Preview** (the default) changes nothing, **Guide** points at the control, **Live** really does it.
